@@ -1,0 +1,16 @@
+services:
+  sber-acquiring-mock:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SBER_MOCK_PUBLIC_BASE_URL: http://127.0.0.1:8080
+      SBER_MOCK_MERCHANTS: test_merchant:test_password
+      SBER_MOCK_CALLBACK_SECRET: test-callback-secret
+      SBER_MOCK_CALLBACK_FORMAT: json_checksum
+      SBER_MOCK_LOG_FORMAT: json
+    volumes:
+      - mock-data:/data
+
+volumes:
+  mock-data:

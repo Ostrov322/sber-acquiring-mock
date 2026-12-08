@@ -48,6 +48,19 @@ Testing against public acquiring sandboxes frequently breaks local development a
 
 ---
 
+## Screenshots
+
+### Gateway Inspector (`/_ui/`)
+![Gateway Inspector UI](docs/screenshots/inspector-ui.png)
+
+### Hosted Sandbox Checkout (`/pp/pay`)
+![Hosted Sandbox Checkout](docs/screenshots/checkout-page.png)
+
+### 3-D Secure Challenge (`/pp/3ds`)
+![3-D Secure Challenge](docs/screenshots/3ds-challenge.png)
+
+---
+
 ## Fact-Store Layout
 
 ```text

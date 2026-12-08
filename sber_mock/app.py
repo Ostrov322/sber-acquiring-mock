@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import json
 import logging
+import os
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -14,12 +16,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import httpx
 
 from . import __version__
-from .callbacks import CallbackDispatcher, CallbackTarget
+from .callbacks import CallbackDispatcher, OutboxWorker
 from .config import Settings, load_settings
-from .engine import GatewayEngine, PendingCallback
+from .engine import GatewayEngine
+from .facts import FactStore
 from .logging_setup import configure_logging, log_event
 from .models import STATE_NAMES
-from .store import FactStore
 from .ui import render_3ds_page, render_inspector_page, render_payment_page
 
 logger = logging.getLogger("sber_mock.http")
@@ -131,23 +133,46 @@ def create_app(
         retry_delay=cfg.callback_retry_delay,
         transport=callback_transport,
     )
+    outbox_worker = OutboxWorker(
+        store,
+        cfg,
+        dispatcher,
+        clock=clock,
+        attempt_timeout_ms=int(cfg.outbox_attempt_timeout_secs * 1000),
+    )
 
-    app = FastAPI(title="sber-acquiring-mock", version=__version__)
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            store.close()
+
+    app = FastAPI(title="sber-acquiring-mock", version=__version__, lifespan=lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.engine = engine
     app.state.dispatcher = dispatcher
+    app.state.outbox_worker = outbox_worker
 
-    async def _send_callbacks(callbacks: list[PendingCallback]) -> None:
-        for cb in callbacks:
-            delivery = await dispatcher.dispatch(
-                order_id=cb.order_id,
-                order_number=cb.order_number,
-                operation=cb.operation,
-                status=cb.status,
-                target=cb.target,
-            )
-            engine.record_delivery(delivery)
+    async def _deliver_outbox(intents: list[tuple[str, str]]) -> None:
+        for order_id, name in intents:
+            await outbox_worker.deliver_intent(order_id, name)
+        await outbox_worker.sweep()
+        store.cleanup_ttl(
+            ttl_orders_secs=cfg.ttl_orders_secs,
+            ttl_bindings_secs=cfg.ttl_bindings_secs,
+            ttl_tmp_secs=cfg.ttl_tmp_secs,
+        )
+
+    def _schedule_outbox(
+        background_tasks: BackgroundTasks,
+        intents: list[tuple[str, str]],
+        *,
+        maintain: bool = False,
+    ) -> None:
+        if intents or maintain:
+            background_tasks.add_task(_deliver_outbox, intents)
 
     @app.middleware("http")
     async def structured_request_logging(request: Request, call_next: Any):
@@ -160,6 +185,7 @@ def create_app(
             logger,
             logging.INFO,
             "http.request",
+            pid=os.getpid(),
             request_id=request_id,
             method=request.method,
             path=request.url.path,
@@ -189,8 +215,7 @@ def create_app(
             two_stage=two_stage,
             idempotency_key=request.headers.get("x-idempotencyKey"),
         )
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def register_ep(request: Request, background_tasks: BackgroundTasks):
@@ -204,8 +229,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.deposit(params, idempotency_key=request.headers.get("x-idempotencyKey"))
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def reverse_ep(request: Request, background_tasks: BackgroundTasks):
@@ -213,8 +237,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.reverse(params, idempotency_key=request.headers.get("x-idempotencyKey"))
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def refund_ep(request: Request, background_tasks: BackgroundTasks):
@@ -222,8 +245,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.refund(params, idempotency_key=request.headers.get("x-idempotencyKey"))
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def status_ep(request: Request, background_tasks: BackgroundTasks):
@@ -231,8 +253,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.get_order_status_extended(params)
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents, maintain=True)
         return JSONResponse(res.response)
 
     async def decline_ep(request: Request, background_tasks: BackgroundTasks):
@@ -240,8 +261,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.decline(params)
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def payment_binding_ep(request: Request, background_tasks: BackgroundTasks):
@@ -249,8 +269,7 @@ def create_app(
         if err or params is None:
             return JSONResponse(err)
         res = engine.payment_order_binding(params)
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
     async def get_bindings_ep(request: Request):
@@ -288,7 +307,7 @@ def create_app(
     # ------------------------------------------------------------------
     @app.get("/pp/pay", response_class=HTMLResponse)
     async def hosted_payment_page(orderId: str = ""):
-        order = engine.get_order(orderId)
+        order = engine.get_order(orderId, include_meta=True)
         if not order:
             return HTMLResponse("<h1>Order not found</h1>", status_code=404)
         return HTMLResponse(render_payment_page(order))
@@ -298,26 +317,24 @@ def create_app(
         form = await request.form()
         order_id = str(form.get("orderId") or "")
         action = str(form.get("action") or "pay")
-        order = engine.get_order(order_id)
+        order = engine.get_order(order_id, include_meta=True)
         if not order:
             return HTMLResponse("<h1>Order not found</h1>", status_code=404)
 
         if action == "decline":
             res = engine.force_decline(order_id, action_code=-2006, reason="Cancelled by payer")
-            if res.callbacks:
-                background_tasks.add_task(_send_callbacks, res.callbacks)
+            _schedule_outbox(background_tasks, res.outbox_intents)
             target = order.fail_url or order.return_url
             return RedirectResponse(_append_order_query(target, order_id), status_code=303)
 
-        outcome, callbacks, info = engine.submit_card_payment(
+        outcome, intents, info = engine.submit_card_payment(
             order_id,
             pan=str(form.get("pan") or ""),
             expiration=str(form.get("expiration") or ""),
             cvc=str(form.get("cvc") or ""),
             cardholder=str(form.get("cardholder") or "").strip() or None,
         )
-        if callbacks:
-            background_tasks.add_task(_send_callbacks, callbacks)
+        _schedule_outbox(background_tasks, intents)
 
         if outcome == "error":
             return HTMLResponse(
@@ -348,11 +365,10 @@ def create_app(
         if not order:
             return HTMLResponse("<h1>Order not found</h1>", status_code=404)
 
-        outcome, callbacks, info = engine.complete_3ds(
+        outcome, intents, info = engine.complete_3ds(
             order_id, otp, cancelled=(action == "cancel")
         )
-        if callbacks:
-            background_tasks.add_task(_send_callbacks, callbacks)
+        _schedule_outbox(background_tasks, intents)
 
         if outcome == "error":
             return HTMLResponse(
@@ -369,7 +385,13 @@ def create_app(
     # ------------------------------------------------------------------
     @app.get("/_mock/health")
     async def mock_health():
-        return {"ok": True, "version": __version__, "ephemeral": cfg.ephemeral}
+        return {
+            "ok": True,
+            "version": __version__,
+            "ephemeral": cfg.ephemeral,
+            "pid": os.getpid(),
+            "storage": "immutable_facts",
+        }
 
     @app.get("/_mock/state")
     async def mock_state():
@@ -413,8 +435,7 @@ def create_app(
         raw = await request.body()
         body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
         res = engine.force_pay(order_id, pan=body.get("pan"))
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         status_code = 404 if res.response.get("error") == "Order not found" else 200
         return JSONResponse(res.response, status_code=status_code)
 
@@ -427,16 +448,14 @@ def create_app(
             action_code=int(body.get("actionCode", 116)),
             reason=str(body.get("reason") or "Declined by mock"),
         )
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         status_code = 404 if res.response.get("error") == "Order not found" else 200
         return JSONResponse(res.response, status_code=status_code)
 
     @app.post("/_mock/orders/{order_id}/expire")
     async def mock_force_expire(order_id: str, background_tasks: BackgroundTasks):
         res = engine.force_expire(order_id)
-        if res.callbacks:
-            background_tasks.add_task(_send_callbacks, res.callbacks)
+        _schedule_outbox(background_tasks, res.outbox_intents)
         status_code = 404 if res.response.get("error") == "Order not found" else 200
         return JSONResponse(res.response, status_code=status_code)
 
@@ -464,29 +483,24 @@ def create_app(
                     "error": d.error,
                     "timestampMs": d.timestamp_ms,
                 }
-                for d in engine.list_deliveries()
+                for d in outbox_worker.list_deliveries()
             ]
         }
 
     @app.post("/_mock/callbacks/{delivery_id}/resend")
     async def mock_resend_callback(delivery_id: str):
-        existing = engine.find_delivery(delivery_id)
-        if not existing:
+        created_intent = engine.create_resend_intent(delivery_id)
+        if not created_intent:
             return JSONResponse({"error": "Delivery not found"}, status_code=404)
-        target = engine.build_callback_target_for_order(existing.order_id) or CallbackTarget(
-            url=existing.target_url,
-            secret=cfg.callback_secret,
-            fmt=cfg.callback_format,
-        )
-        delivery = await dispatcher.dispatch(
-            order_id=existing.order_id,
-            order_number=existing.order_number,
-            operation=existing.operation,
-            status=existing.status,
-            target=target,
-        )
-        engine.record_delivery(delivery)
-        return {"ok": delivery.success, "deliveryId": delivery.delivery_id, "httpStatus": delivery.http_status}
+        order_id, resend_name = created_intent
+        delivery = await outbox_worker.deliver_intent(order_id, resend_name)
+        if not delivery:
+            return JSONResponse({"error": "Delivery failed to dispatch"}, status_code=500)
+        return {
+            "ok": delivery.success,
+            "deliveryId": delivery.delivery_id,
+            "httpStatus": delivery.http_status,
+        }
 
     @app.get("/", include_in_schema=False)
     async def root_redirect():

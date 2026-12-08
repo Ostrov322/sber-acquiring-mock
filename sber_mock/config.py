@@ -37,6 +37,10 @@ class Settings:
     callback_retry_delay: float = 0.5
     log_format: LogFormat = "pretty"
     log_level: str = "INFO"
+    ttl_orders_secs: int = 86400
+    ttl_bindings_secs: int = 2592000
+    ttl_tmp_secs: int = 300
+    outbox_attempt_timeout_secs: float = 10.0
 
 
 def _default_merchants() -> dict[str, MerchantCredential]:
@@ -144,4 +148,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         callback_retry_delay=max(0.0, float(source.get("SBER_MOCK_CALLBACK_RETRY_DELAY") or "0.5")),
         log_format=log_format,  # type: ignore[arg-type]
         log_level=(source.get("SBER_MOCK_LOG_LEVEL") or "INFO").strip().upper(),
+        ttl_orders_secs=max(0, int(source.get("SBER_MOCK_TTL_ORDERS_SECS") or "86400")),
+        ttl_bindings_secs=max(0, int(source.get("SBER_MOCK_TTL_BINDINGS_SECS") or "2592000")),
+        ttl_tmp_secs=max(1, int(source.get("SBER_MOCK_TTL_TMP_SECS") or "300")),
+        outbox_attempt_timeout_secs=max(
+            0.1, float(source.get("SBER_MOCK_OUTBOX_ATTEMPT_TIMEOUT_SECS") or "10.0")
+        ),
     )

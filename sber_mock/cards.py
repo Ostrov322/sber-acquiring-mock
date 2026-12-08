@@ -11,6 +11,7 @@ from .logging_setup import mask_pan_value
 
 @dataclass(frozen=True)
 class TestCardProfile:
+    profile_id: str
     pan: str
     expiry_yyyymm: str
     cvc: str
@@ -26,6 +27,7 @@ class TestCardProfile:
 # Official public test cards published in Sberbank Gateway documentation (v1.1.13)
 PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
     "2202205000012424": TestCardProfile(
+        profile_id="mir_frictionless",
         pan="2202205000012424",
         expiry_yyyymm="203505",
         cvc="669",
@@ -34,6 +36,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         requires_3ds=False,
     ),
     "2202205300068092": TestCardProfile(
+        profile_id="mir_3ds_limit_100",
         pan="2202205300068092",
         expiry_yyyymm="203112",
         cvc="583",
@@ -44,6 +47,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         fixed_balance=10_000,
     ),
     "4006800900962514": TestCardProfile(
+        profile_id="visa_3ds",
         pan="4006800900962514",
         expiry_yyyymm="203005",
         cvc="706",
@@ -53,6 +57,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         acs_code="111111",
     ),
     "5469980100048525": TestCardProfile(
+        profile_id="mc_3ds",
         pan="5469980100048525",
         expiry_yyyymm="203112",
         cvc="041",
@@ -62,6 +67,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         acs_code="111111",
     ),
     "2202206100040083": TestCardProfile(
+        profile_id="mir_no_3ds",
         pan="2202206100040083",
         expiry_yyyymm="203112",
         cvc="061",
@@ -70,6 +76,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         requires_3ds=False,
     ),
     "2202206000270541": TestCardProfile(
+        profile_id="mir_corp_3ds",
         pan="2202206000270541",
         expiry_yyyymm="202805",
         cvc="123",
@@ -79,6 +86,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         acs_code="111111",
     ),
     "2202205000060910": TestCardProfile(
+        profile_id="mir_no_funds",
         pan="2202205000060910",
         expiry_yyyymm="202806",
         cvc="810",
@@ -90,6 +98,7 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         decline_description="Insufficient funds",
     ),
     "2202202107593166": TestCardProfile(
+        profile_id="mir_expired",
         pan="2202202107593166",
         expiry_yyyymm="202206",
         cvc="123",
@@ -99,6 +108,10 @@ PUBLIC_TEST_CARDS: dict[str, TestCardProfile] = {
         decline_action_code=101,
         decline_description="Expired card",
     ),
+}
+
+PROFILES_BY_ID: dict[str, TestCardProfile] = {
+    card.profile_id: card for card in PUBLIC_TEST_CARDS.values()
 }
 
 
@@ -113,6 +126,7 @@ class CardEvaluation:
     masked_pan: str
     expiration_yyyymm: str
     payment_system: str
+    profile_id: str = "generic"
     error_code: str | None = None
     error_message: str | None = None
 
@@ -167,6 +181,90 @@ def is_card_expired(expiration_yyyymm: str, now: datetime | None = None) -> bool
     year = int(expiration_yyyymm[:4])
     month = int(expiration_yyyymm[4:])
     return (year, month) < (dt.year, dt.month)
+
+
+def _evaluate_profile(
+    profile: TestCardProfile | None,
+    *,
+    masked_pan: str,
+    expiration_yyyymm: str,
+    payment_system: str,
+    amount: int,
+    now: datetime | None = None,
+    profile_id_override: str | None = None,
+) -> CardEvaluation:
+    resolved_profile_id = (
+        profile.profile_id if profile else (profile_id_override or "generic")
+    )
+
+    if profile and profile.decline_action_code is not None:
+        return CardEvaluation(
+            valid_format=True,
+            approved=False,
+            requires_3ds=profile.requires_3ds,
+            acs_code=profile.acs_code if profile.requires_3ds else None,
+            action_code=profile.decline_action_code,
+            action_description=profile.decline_description,
+            masked_pan=masked_pan,
+            expiration_yyyymm=expiration_yyyymm,
+            payment_system=payment_system,
+            profile_id=resolved_profile_id,
+        )
+
+    if is_card_expired(expiration_yyyymm, now=now):
+        return CardEvaluation(
+            valid_format=True,
+            approved=False,
+            requires_3ds=False,
+            acs_code=None,
+            action_code=101,
+            action_description="Expired card",
+            masked_pan=masked_pan,
+            expiration_yyyymm=expiration_yyyymm,
+            payment_system=payment_system,
+            profile_id=resolved_profile_id,
+        )
+
+    if profile and profile.fixed_balance is not None and amount > profile.fixed_balance:
+        return CardEvaluation(
+            valid_format=True,
+            approved=False,
+            requires_3ds=profile.requires_3ds,
+            acs_code=profile.acs_code if profile.requires_3ds else None,
+            action_code=116,
+            action_description="Insufficient funds",
+            masked_pan=masked_pan,
+            expiration_yyyymm=expiration_yyyymm,
+            payment_system=payment_system,
+            profile_id=resolved_profile_id,
+        )
+
+    if profile and profile.requires_3ds:
+        return CardEvaluation(
+            valid_format=True,
+            approved=True,
+            requires_3ds=True,
+            acs_code=profile.acs_code,
+            action_code=0,
+            action_description="Approved",
+            masked_pan=masked_pan,
+            expiration_yyyymm=expiration_yyyymm,
+            payment_system=payment_system,
+            profile_id=resolved_profile_id,
+        )
+
+    return CardEvaluation(
+        valid_format=True,
+        approved=True,
+        requires_3ds=False,
+        acs_code=None,
+        action_code=0,
+        action_description="Approved",
+        masked_pan=masked_pan,
+        expiration_yyyymm=expiration_yyyymm,
+        payment_system=payment_system,
+        profile_id=resolved_profile_id,
+    )
 
 
 def evaluate_card(
@@ -226,67 +324,46 @@ def evaluate_card(
     profile = PUBLIC_TEST_CARDS.get(digits)
     masked = mask_pan_value(digits)
     system = profile.payment_system if profile else detect_payment_system(digits)
+    return _evaluate_profile(
+        profile,
+        masked_pan=masked,
+        expiration_yyyymm=exp_norm,
+        payment_system=system,
+        amount=amount,
+        now=now,
+    )
 
-    if profile and profile.decline_action_code is not None:
-        return CardEvaluation(
-            valid_format=True,
-            approved=False,
-            requires_3ds=profile.requires_3ds,
-            acs_code=profile.acs_code if profile.requires_3ds else None,
-            action_code=profile.decline_action_code,
-            action_description=profile.decline_description,
-            masked_pan=masked,
-            expiration_yyyymm=exp_norm,
-            payment_system=system,
-        )
 
-    if is_card_expired(exp_norm, now=now):
+def evaluate_binding_profile(
+    profile_id: str,
+    masked_pan: str,
+    expiration_yyyymm: str,
+    payment_system: str,
+    amount: int,
+    now: datetime | None = None,
+) -> CardEvaluation:
+    """Evaluate binding payment outcome using non-sensitive profile ID (no raw PAN needed)."""
+    profile = PROFILES_BY_ID.get(profile_id)
+    exp_norm = normalize_expiration(expiration_yyyymm)
+    if not exp_norm:
         return CardEvaluation(
-            valid_format=True,
+            valid_format=False,
             approved=False,
             requires_3ds=False,
             acs_code=None,
             action_code=101,
             action_description="Expired card",
-            masked_pan=masked,
-            expiration_yyyymm=exp_norm,
-            payment_system=system,
+            masked_pan=masked_pan,
+            expiration_yyyymm=expiration_yyyymm,
+            payment_system=payment_system,
+            profile_id=profile_id or "generic",
         )
-
-    if profile and profile.fixed_balance is not None and amount > profile.fixed_balance:
-        return CardEvaluation(
-            valid_format=True,
-            approved=False,
-            requires_3ds=profile.requires_3ds,
-            acs_code=profile.acs_code if profile.requires_3ds else None,
-            action_code=116,
-            action_description="Insufficient funds",
-            masked_pan=masked,
-            expiration_yyyymm=exp_norm,
-            payment_system=system,
-        )
-
-    if profile and profile.requires_3ds:
-        return CardEvaluation(
-            valid_format=True,
-            approved=True,
-            requires_3ds=True,
-            acs_code=profile.acs_code,
-            action_code=0,
-            action_description="Approved",
-            masked_pan=masked,
-            expiration_yyyymm=exp_norm,
-            payment_system=system,
-        )
-
-    return CardEvaluation(
-        valid_format=True,
-        approved=True,
-        requires_3ds=False,
-        acs_code=None,
-        action_code=0,
-        action_description="Approved",
-        masked_pan=masked,
+    return _evaluate_profile(
+        profile,
+        masked_pan=masked_pan,
         expiration_yyyymm=exp_norm,
-        payment_system=system,
+        payment_system=payment_system,
+        amount=amount,
+        now=now,
+        profile_id_override=profile_id or "generic",
     )

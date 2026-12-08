@@ -3,6 +3,7 @@ services:
     build: .
     ports:
       - "127.0.0.1:8080:8080"
+    command: ["sber-acquiring-mock", "--host", "0.0.0.0", "--port", "8080", "--workers", "2"]
     environment:
       SBER_MOCK_PUBLIC_BASE_URL: http://127.0.0.1:8080
       SBER_MOCK_MERCHANTS: test_merchant:test_password

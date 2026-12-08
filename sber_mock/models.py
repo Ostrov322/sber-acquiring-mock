@@ -28,14 +28,6 @@ STATE_NAMES: dict[int, str] = {
 }
 
 
-@dataclass(frozen=True)
-class FactEvent:
-    seq: int
-    ts: str
-    kind: str
-    payload: dict[str, Any]
-
-
 @dataclass
 class OperationRecord:
     operation: str
@@ -98,10 +90,28 @@ class BindingState:
     masked_pan: str
     expiry_date: str
     payment_system: str
-    card_profile_pan: str
+    card_profile: str = "generic"
     active: bool = True
     created_at_ms: int = 0
     initial_order_id: str | None = None
+
+
+@dataclass
+class OutboxIntent:
+    order_id: str
+    order_hash: str
+    name: str
+    delivery_id: str
+    order_number: str
+    merchant: str
+    operation: str
+    status: int
+    url: str
+    fmt: str
+    mode: str
+    max_tries: int
+    due_at_ms: int
+    retry_delay_ms: int
 
 
 @dataclass

@@ -7,11 +7,57 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import parse_qsl, quote_plus, urlsplit, urlunsplit
 
 SENSITIVE_SECRET_KEYS = frozenset(
     {"password", "cvc", "cvv", "secret", "token", "callback_secret", "api_key"}
 )
 PAN_KEYS = frozenset({"pan", "cardnumber", "card_number"})
+URL_KEYS = frozenset(
+    {
+        "url",
+        "target_url",
+        "targeturl",
+        "callback_url",
+        "callbackurl",
+        "dynamic_callback_url",
+        "dynamiccallbackurl",
+        "return_url",
+        "returnurl",
+        "fail_url",
+        "failurl",
+    }
+)
+
+
+def redact_url(raw: str) -> str:
+    """Strip userinfo credentials and redact query parameter values from a URL."""
+    text = raw.strip()
+    if not text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "***"
+    if not parts.scheme and not parts.netloc:
+        return text
+
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    if parts.username is not None or parts.password is not None:
+        netloc = f"***@{netloc}"
+
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        query = "&".join(f"{quote_plus(k)}=***" for k, _ in pairs) if pairs else "***"
+
+    fragment = "***" if parts.fragment else ""
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
 
 def mask_pan_value(raw: str) -> str:
@@ -32,6 +78,8 @@ def mask_sensitive(value: Any) -> Any:
                 masked[key] = "***"
             elif lowered in PAN_KEYS and isinstance(item, str):
                 masked[key] = mask_pan_value(item)
+            elif lowered in URL_KEYS and isinstance(item, str):
+                masked[key] = redact_url(item)
             else:
                 masked[key] = mask_sensitive(item)
         return masked

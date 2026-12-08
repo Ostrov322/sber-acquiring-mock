@@ -21,7 +21,7 @@ from .logging_setup import log_event
 
 logger = logging.getLogger("sber_mock.facts")
 
-# Target <= 700 B for NTFS MFT residency; warn cleanly if a hot fact exceeds 1000 B.
+# Target <= 700 B for NTFS MFT residency; warn cleanly at >= 1000 B.
 HOT_FACT_WARN_BYTES = 1000
 MAX_FACT_FILENAME_LEN = 40
 
@@ -29,8 +29,8 @@ _LOWER_ASCII_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _LOWER_FILENAME_RE = re.compile(r"^[a-z0-9_.-]+$")
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
-SINGLE_FACTS = frozenset({"order", "meta", "acs", "confirmed", "final"})
-NUMBERED_FACTS = frozenset({"refund"})
+SINGLE_FACTS = frozenset({"order", "meta", "acs", "confirmed"})
+NUMBERED_FACTS = frozenset({"txn"})
 EVENT_KINDS = frozenset({"binding", "status"})
 INDEX_KINDS = frozenset({"order_number", "idempotency", "binding", "binding_state", "delivery"})
 STREAM_KINDS = frozenset({"register"})
@@ -47,13 +47,14 @@ OUTBOX_EXACT_NAMES = frozenset(
 OUTBOX_INDEXED_PREFIXES = ("cb_refund_", "cb_resend_")
 
 _PERMISSION_RETRY_DELAYS_S = (0.001, 0.002, 0.004, 0.008, 0.016)
-_NO_HARDLINK_ERRNOS = frozenset(
+_UNSUPPORTED_ATOMIC_ERRNOS = frozenset(
     err
     for err in (
         getattr(errno, "EPERM", None),
         getattr(errno, "EOPNOTSUPP", None),
         getattr(errno, "ENOSYS", None),
         getattr(errno, "EXDEV", None),
+        getattr(errno, "EINVAL", None),
     )
     if err is not None
 )
@@ -62,6 +63,20 @@ _NO_HARDLINK_ERRNOS = frozenset(
 def hash_key(key: str) -> str:
     """Hash a raw UTF-8 key deterministically without case folding or whitespace trimming."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def make_order_number_key(merchant: str, order_number: str) -> str:
+    """Build canonical case-sensitive key for (merchant, orderNumber) index lookups."""
+    return json.dumps([merchant, order_number], ensure_ascii=False, separators=(",", ":"))
+
+
+def make_idempotency_key(merchant: str, endpoint: str, idempotency_key: str) -> str:
+    """Build canonical case-sensitive key for idempotency index lookups."""
+    return json.dumps(
+        [merchant, endpoint, idempotency_key],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def utc_iso_ms(ts_ms: int | None = None) -> str:
@@ -179,6 +194,7 @@ class FactStore:
         *,
         ephemeral: bool = False,
         namespace: str = "sber",
+        verify_capabilities: bool = True,
     ) -> None:
         if not _LOWER_ASCII_NAME_RE.fullmatch(namespace):
             raise ValueError(f"Invalid namespace: {namespace!r}")
@@ -202,12 +218,36 @@ class FactStore:
         self._last_cleanup_monotonic = 0.0
 
         self._ensure_layout()
+        if verify_capabilities:
+            self._verify_atomic_create_once()
 
     def _ensure_layout(self) -> None:
         self.orders_dir.mkdir(parents=True, exist_ok=True)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.stream_dir.mkdir(parents=True, exist_ok=True)
         self.outbox_dir.mkdir(parents=True, exist_ok=True)
+
+    def _verify_atomic_create_once(self) -> None:
+        """Fail loudly at startup if the underlying filesystem lacks atomic no-replace."""
+        probe_name = f".probe.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        probe_path = self.base / probe_name
+        try:
+            first = self._publish_bytes_once(self.base, probe_name, b"{}", temp_prefix="probe")
+            second = self._publish_bytes_once(self.base, probe_name, b"{}", temp_prefix="probe")
+            if not first or second:
+                raise RuntimeError(
+                    f"Filesystem at {self.root} failed atomic create-once check "
+                    f"(first={first}, second={second})"
+                )
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno in _UNSUPPORTED_ATOMIC_ERRNOS:
+                raise RuntimeError(
+                    f"Filesystem at {self.root} does not support atomic create-once "
+                    f"publication: {exc}"
+                ) from exc
+            raise
+        finally:
+            self._unlink_quiet(probe_path)
 
     def close(self) -> None:
         if self._temp_dir_obj is not None:
@@ -258,6 +298,39 @@ class FactStore:
         finally:
             os.close(fd)
 
+    def _write_temp_excl(self, directory: Path, temp_prefix: str, raw: bytes) -> Path:
+        """Create and populate a fresh temp file, retrying transient PermissionError cleanly."""
+        pid = os.getpid()
+        prefix = temp_prefix[:10]
+        for idx, delay in enumerate(_PERMISSION_RETRY_DELAYS_S):
+            tmp = directory / f".{prefix}.{pid}.{uuid.uuid4().hex[:12]}.tmp"
+            try:
+                self._write_raw_excl(tmp, raw)
+                return tmp
+            except PermissionError:
+                self._unlink_quiet(tmp)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "facts.permission_retry",
+                    pid=pid,
+                    attempt=idx + 1,
+                    delay_ms=int(delay * 1000),
+                    path=str(tmp),
+                )
+                time.sleep(delay)
+            except BaseException:
+                self._unlink_quiet(tmp)
+                raise
+
+        tmp = directory / f".{prefix}.{pid}.{uuid.uuid4().hex[:12]}.tmp"
+        try:
+            self._write_raw_excl(tmp, raw)
+            return tmp
+        except BaseException:
+            self._unlink_quiet(tmp)
+            raise
+
     def _publish_bytes_once(
         self,
         directory: Path,
@@ -269,26 +342,26 @@ class FactStore:
         """Publish bytes atomically under target filename; return False if target exists."""
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / filename
-        tmp = directory / f".{temp_prefix[:10]}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-        self._write_raw_excl(tmp, raw)
+        tmp = self._write_temp_excl(directory, temp_prefix, raw)
 
         try:
             if os.name == "nt":
-                # Windows os.rename fails atomically with FileExistsError and keeps MFT residency.
+                # Windows os.rename fails atomically with FileExistsError and preserves MFT residency.
                 self._retry_permission(lambda: os.rename(str(tmp), str(target)), target)
                 return True
 
-            # POSIX os.rename overwrites silently; os.link fails atomically with EEXIST.
-            try:
-                self._retry_permission(lambda: os.link(str(tmp), str(target)), target)
-                return True
-            except OSError as exc:
-                if isinstance(exc, FileExistsError) or exc.errno not in _NO_HARDLINK_ERRNOS:
-                    raise
-                self._retry_permission(lambda: self._write_raw_excl(target, raw), target)
-                return True
+            # POSIX os.rename overwrites silently; os.link is strictly atomic and raises EEXIST.
+            self._retry_permission(lambda: os.link(str(tmp), str(target)), target)
+            return True
         except FileExistsError:
             return False
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno in _UNSUPPORTED_ATOMIC_ERRNOS:
+                raise RuntimeError(
+                    f"Filesystem at {directory} does not support atomic create-once "
+                    f"publication: {exc}"
+                ) from exc
+            raise
         finally:
             self._unlink_quiet(tmp)
 
@@ -308,7 +381,7 @@ class FactStore:
             raise ValueError(f"Invalid stem: {stem!r}")
 
         raw = _encode_compact_json(fact)
-        if warn_size and len(raw) > HOT_FACT_WARN_BYTES:
+        if warn_size and len(raw) >= HOT_FACT_WARN_BYTES:
             log_event(
                 logger,
                 logging.WARNING,
@@ -466,6 +539,7 @@ class FactStore:
                 continue
             if entry.is_dir():
                 result.append(Path(entry.path))
+        result.sort(key=lambda p: p.name)
         return result
 
     # ------------------------------------------------------------------
@@ -492,6 +566,10 @@ class FactStore:
     def get_index(self, kind: str, key: str) -> dict[str, Any] | None:
         validate_index_kind(kind)
         return self.get(self.index_dir / kind, hash_key(key))
+
+    def remove_index(self, kind: str, key: str) -> None:
+        validate_index_kind(kind)
+        self._unlink_quiet(self.index_dir / kind / f"{hash_key(key)}.json")
 
     def list_index_items(self, kind: str) -> list[dict[str, Any]]:
         validate_index_kind(kind)
@@ -733,14 +811,26 @@ class FactStore:
 
         result: list[tuple[Path, dict[str, Any]]] = []
         for fname, path in entries:
-            try:
+            def _read_ptr() -> dict[str, Any]:
                 with open(path, "r", encoding="utf-8") as handle:
-                    data = json.load(handle)
+                    return json.load(handle)
+
+            try:
+                data = self._retry_permission(_read_ptr, path)
                 result.append((path, data))
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                # Transient sharing violation even after retries; skip this pointer for now.
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "facts.ptr_read_skipped",
+                    pid=os.getpid(),
+                    path=str(path),
+                )
+                continue
             except json.JSONDecodeError:
-                # Parse metadata directly from filename fallback if pointer JSON is unreadable
                 parts = fname[:-4].split("-", 2)
                 if len(parts) == 3:
                     result.append((path, {"order_hash": parts[1], "name": parts[2], "due_at_ms": 0}))
@@ -758,7 +848,7 @@ class FactStore:
             for entry in os.scandir(directory):
                 if entry.name.startswith(".") and entry.name.endswith(".tmp") and entry.is_file():
                     try:
-                        if entry.stat().st_mtime < cutoff_epoch_s:
+                        if entry.stat().st_mtime <= cutoff_epoch_s:
                             os.unlink(entry.path)
                             removed += 1
                     except OSError:
@@ -780,6 +870,73 @@ class FactStore:
             pass
         return latest
 
+    def _retire_order_dir(self, odir: Path, order_hash: str) -> None:
+        """Delete an expired order directory along with all dependent order indexes."""
+        order_fact = self.get(odir, "order")
+        if order_fact:
+            merchant = str(order_fact.get("merchant") or "")
+            order_number = str(order_fact.get("order_number") or "")
+            if merchant and order_number:
+                self.remove_index("order_number", make_order_number_key(merchant, order_number))
+            if order_fact.get("idem_key") and merchant:
+                ep = "registerPreAuth" if order_fact.get("two_stage") else "register"
+                self.remove_index(
+                    "idempotency",
+                    make_idempotency_key(merchant, ep, str(order_fact["idem_key"])),
+                )
+            if order_fact.get("cb_delivery_id"):
+                self.remove_index("delivery", str(order_fact["cb_delivery_id"]))
+
+            confirmed_fact = self.get(odir, "confirmed")
+            if confirmed_fact:
+                if confirmed_fact.get("cb_delivery_id"):
+                    self.remove_index("delivery", str(confirmed_fact["cb_delivery_id"]))
+                if confirmed_fact.get("idem_key") and merchant:
+                    c_ep = "paymentOrderBinding" if confirmed_fact.get("used_binding") else "decline"
+                    self.remove_index(
+                        "idempotency",
+                        make_idempotency_key(merchant, c_ep, str(confirmed_fact["idem_key"])),
+                    )
+
+            for _, tf in self.list_numbered(odir, "txn"):
+                if tf.get("cb_delivery_id"):
+                    self.remove_index("delivery", str(tf["cb_delivery_id"]))
+                if tf.get("idem_key") and merchant and tf.get("op"):
+                    self.remove_index(
+                        "idempotency",
+                        make_idempotency_key(merchant, str(tf["op"]), str(tf["idem_key"])),
+                    )
+
+        for name in self.list_outbox_names_in_dir(odir):
+            intent = self.get(odir, f"outbox_{name}")
+            if intent and intent.get("delivery_id"):
+                self.remove_index("delivery", str(intent["delivery_id"]))
+
+        self._remove_order_ptrs(order_hash)
+        shutil.rmtree(odir, ignore_errors=True)
+
+    def _prune_orphan_order_indexes(self, directory: Path, cutoff_epoch_s: float) -> int:
+        """Remove old index entries only when their owning order directory no longer exists."""
+        if not directory.exists():
+            return 0
+        removed = 0
+        for entry in os.scandir(directory):
+            if entry.name.startswith(".") or not entry.is_file() or not entry.name.endswith(".json"):
+                continue
+            try:
+                if entry.stat().st_mtime >= cutoff_epoch_s:
+                    continue
+                data = self.get(directory, entry.name[:-5])
+                order_id = data.get("order_id") if isinstance(data, dict) else None
+                if isinstance(order_id, str) and order_id:
+                    if (self.order_dir(order_id) / "order.json").exists():
+                        continue
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
     def cleanup_ttl(
         self,
         *,
@@ -788,7 +945,7 @@ class FactStore:
         ttl_tmp_secs: int = 300,
         force: bool = False,
     ) -> int:
-        """Lazily remove expired temp files, order directories, streams, and indexes."""
+        """Lazily remove expired temp files, order directories, streams, and orphan indexes."""
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_cleanup_monotonic) < 60.0:
             return 0
@@ -801,12 +958,11 @@ class FactStore:
         # 1. Orphan .tmp files in top-level service dirs
         removed += self._clean_tmp_in_dir(self.outbox_dir, tmp_cutoff)
         for kind in INDEX_KINDS:
-            kind_dir = self.index_dir / kind
-            removed += self._clean_tmp_in_dir(kind_dir, tmp_cutoff)
+            removed += self._clean_tmp_in_dir(self.index_dir / kind, tmp_cutoff)
         for kind in STREAM_KINDS:
             removed += self._clean_tmp_in_dir(self.stream_dir / kind, tmp_cutoff)
 
-        # 2. Order directories + nested .tmp cleanup
+        # 2. Order directories + nested .tmp cleanup + coupled index retirement
         order_cutoff = now_s - ttl_orders_secs if ttl_orders_secs > 0 else None
         if self.orders_dir.exists():
             for entry in os.scandir(self.orders_dir):
@@ -819,16 +975,15 @@ class FactStore:
                 if order_cutoff is not None:
                     try:
                         if self._dir_latest_mtime(odir) < order_cutoff:
-                            shutil.rmtree(odir, ignore_errors=True)
-                            self._remove_order_ptrs(entry.name)
+                            self._retire_order_dir(odir, entry.name)
                             removed += 1
                     except OSError:
                         pass
 
-        # 3. Short-lived indexes & streams
+        # 3. Orphan short-lived indexes & streams
         if order_cutoff is not None:
             for kind in ("order_number", "idempotency", "delivery"):
-                removed += self._prune_files_older_than(self.index_dir / kind, order_cutoff)
+                removed += self._prune_orphan_order_indexes(self.index_dir / kind, order_cutoff)
             for kind in STREAM_KINDS:
                 removed += self._prune_files_older_than(self.stream_dir / kind, order_cutoff)
 

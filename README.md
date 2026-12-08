@@ -27,24 +27,25 @@ Testing against public acquiring sandboxes frequently breaks local development a
   - `paymentOrderBinding.do`, `getBindings.do`, `bindCard.do`, `unbindCard.do`
 - **Immutable Fact-File Storage & Multi-Worker Safety:**
   - Stateless request handlers with **zero in-memory state caches** (`--workers N` safe out of the box without Redis, SQLite, or `fcntl` locks).
-  - Every transition writes an immutable JSON fact atomically (`orders/<sha256(orderId)>/`, `index/`, `stream/`, `_outbox/`) using POSIX `os.link` / Windows NTFS `os.rename`.
-  - Mutually exclusive outcomes share a single create-once file (`confirmed.json` for payment/decline/expiry, `final.json` for `deposit` vs `reverse`), while concurrent refunds resolve deterministically via CAS over `refund-<n>.json`.
-  - Hot facts omit `None` fields and offload bulky `orderBundle`/`jsonParams`/customer metadata to `meta.json`, keeping every hot JSON file compact (`< 700` B target for NTFS MFT residency and single-write latency; `< 1000` B soft ceiling).
-  - Transactional file **Outbox** (`outbox_<name>.json` + `try-<n>` + `done` / `stop` + `_outbox/*.ptr`) with fast-path async delivery and automatic cross-worker crash recovery (`sweep()`).
+  - Every transition writes an immutable JSON fact atomically (`orders/<sha256(orderId)>/`, `index/`, `stream/`, `_outbox/`) using POSIX `os.link` or Windows NTFS `os.rename` (validated at startup for process-crash/restart safety across workers without `fsync` overhead per request).
+  - Card payment outcomes compete on a single create-once `confirmed.json`, while all post-confirmation balance transitions (`deposit`, `reverse`, `refund`) serialize deterministically in a single ordered CAS sequence (`txn-1.json`, `txn-2.json`, …) with durable embedded `idem_hash` recovery.
+  - Hot facts omit `None` fields and offload bulky `orderBundle`/`jsonParams`/metadata and oversized URLs to `meta.json`, keeping every hot JSON file compact (`< 700` B target for NTFS MFT residency and single-write latency; `< 1000` B warning threshold).
+  - Transactional file **Outbox** (`outbox_<name>.json` + `try-<n>` + `done` / `stop` + `_outbox/*.ptr`) with fast-path async delivery, cross-worker `sweep()` cursor reconciliation, and automatic intent reconstruction from committed facts.
   - Runs identically in `--ephemeral` CI mode using a disposable temporary directory (and a shared temp directory when `--workers > 1`).
 - **Strict Gateway Semantics (`v1.1.13`):**
-  - Rejects `null` fields anywhere in JSON payloads (`SBER_MOCK_STRICT_NULL=true` → `errorCode: "5"`).
+  - Rejects `null` fields anywhere in JSON payloads and decoded JSON form fields (`SBER_MOCK_STRICT_NULL=true` → `errorCode: "5"`).
   - Enforces merchant credential validation (`userName` + `password`) and cross-merchant isolation.
-  - Supports `x-idempotencyKey` deduplication on `register`, `registerPreAuth`, `deposit`, `reverse`, and `refund`.
-  - Validates `orderBundle.cartItems.items` item sums when `itemAmount` is provided.
+  - Supports `x-idempotencyKey` deduplication on `register`, `registerPreAuth`, `deposit`, `reverse`, `refund`, `decline`, and `paymentOrderBinding`.
+  - Respects `expirationDate` precedence over `sessionTimeoutSecs` and validates `orderBundle.cartItems.items` sums when `itemAmount` is provided.
+  - Returns official `v1.1.13` structures for `getOrderStatusExtended.do` (`operations[]` with `type`/`date`/`amount`/`actionCode`) and `getBindings.do` (`bindingStatus: "1"|"0"`, `DD.MM.YY` `creationDate`, `showExpired`).
 - **HMAC-SHA256 Signed Webhooks & Retries:**
   - Supports `json` (`X-Callback-Checksum` header), `json_checksum` (header + body `checksum`), and `legacy_hmac` (query params + `checksum`).
-  - Supports both default `SBER_MOCK_CALLBACK_URL` and per-order `dynamicCallbackUrl`, with up to `SBER_MOCK_CALLBACK_RETRIES` retries and 1-click manual resend from `/_ui/`.
+  - Supports both default `SBER_MOCK_CALLBACK_URL` and per-order `dynamicCallbackUrl` (with optional `SBER_MOCK_ALLOWED_CALLBACK_HOSTS` allowlist), retries, and 1-click manual resend from `/_ui/`.
   - Callback secrets stay in runtime config only and are never written to disk facts.
 - **Hosted Payment & 3DS Pages + Masked Structured Logs:**
   - Neutral browser checkout (`/pp/pay?orderId=...`) with one-click public test card chips, 3-D Secure OTP screen (`/pp/3ds?orderId=...`, code `111111`), and dark Gateway Inspector (`/_ui/`).
-  - Headless `/_mock/*` endpoints to pay, decline, expire, inspect, or reset orders in automated tests without a browser.
-  - Automatically masks `password`, `cvc`, `secret`, and raw card PANs (`220220******2424`) in logs, and stores only non-sensitive card profile IDs in facts/bindings.
+  - Headless `/_mock/*` endpoints (optionally gated via `SBER_MOCK_CONTROL_TOKEN` / `SBER_MOCK_CONTROL_API_ENABLED`) to pay, decline, expire, inspect, or reset orders in automated tests.
+  - Automatically masks `password`, `cvc`, `secret`, query tokens/userinfo inside URLs, and raw card PANs (`220220******2424`) in logs, storing only non-sensitive card profiles and private hashes on disk.
 
 ---
 
@@ -66,12 +67,11 @@ Testing against public acquiring sandboxes frequently breaks local development a
 ```text
 <SBER_MOCK_DATA_DIR>/sber/
 ├── orders/<sha256(orderId)>/
-│   ├── order.json                 # Immutable registration facts & URLs (< 700 B)
-│   ├── meta.json                  # Optional bulky orderBundle / jsonParams / metadata
+│   ├── order.json                 # Immutable registration facts & compact URLs (< 700 B)
+│   ├── meta.json                  # Optional bulky orderBundle / jsonParams / metadata / long URLs
 │   ├── acs.json                   # Pending 3DS challenge profile (no raw PAN)
 │   ├── confirmed.json             # Mutually exclusive payment success | decline | expired
-│   ├── final.json                 # Mutually exclusive deposit | reverse (first writer wins)
-│   ├── refund-1.json ...          # Numerically indexed refunds
+│   ├── txn-1.json ...             # Ordered CAS balance transitions (deposit / reverse / refund)
 │   ├── _processing.ptr            # Cleared when order leaves active processing
 │   └── outbox_<name>*.json        # Transactional webhook intent, try-<n>, done, stop
 ├── index/
@@ -88,7 +88,9 @@ Testing against public acquiring sandboxes frequently breaks local development a
 
 ---
 
-## Public Test Cards (from `v1.1.13` docs)
+## Public Test Cards (from `v1.1.13` public docs)
+
+Test card numbers, expiry dates, CVC codes, and balance behaviors follow the publicly published Sberbank Gateway sandbox documentation (`https://ecomtest.sberbank.ru/doc`).
 
 | Card Number (PAN) | Expiry | CVC | ACS Code | Behavior |
 | --- | --- | --- | --- | --- |
@@ -131,11 +133,67 @@ Then open the **Gateway Inspector** at [http://127.0.0.1:8080/_ui/](http://127.0
 docker build -t sber-acquiring-mock .
 docker run --rm -p 127.0.0.1:8080:8080 \
   -e SBER_MOCK_EPHEMERAL=true \
+  -e SBER_MOCK_PUBLIC_BASE_URL=http://127.0.0.1:8080 \
   -e SBER_MOCK_MERCHANTS=test_merchant:test_password \
   sber-acquiring-mock
 ```
 
 Or use [docker-compose.example.yml](docker-compose.example.yml).
+
+---
+
+## Integration Guide
+
+Point any backend or test suite using the supported **Sberbank Internet Acquiring `v1.1.13` card-acquiring subset** ([official public docs](https://ecomtest.sberbank.ru/doc)) at the mock instead of the remote sandbox:
+
+### 1. Point Your Backend at the Mock
+- Replace the gateway base URL (`https://ecomtest.sberbank.ru` or `https://securepayments.sberbank.ru`) with `http://127.0.0.1:8080` (or `http://sber-acquiring-mock:8080` inside Docker Compose).
+- Both **v1 JSON** (`/ecomm/gw/partner/api/v1/*.do`) and **legacy REST** (`/payment/rest/*.do`) prefixes are routed identically. Out-of-scope alternative rails (SBP QR, SberPay push, SberSpasibo bonuses, POS lending) are not emulated.
+- Configure `SBER_MOCK_MERCHANTS` (default `test_merchant:test_password`) to match your dev/CI `userName` and `password`. Note: the server reads environment variables directly, so when using a `.env` file locally run `set -a; source .env; set +a` before starting.
+- **Docker note:** when the backend calls `http://sber-acquiring-mock:8080` over the Docker network while a browser opens `formUrl` on the host machine, set `SBER_MOCK_PUBLIC_BASE_URL=http://127.0.0.1:8080`.
+
+### 2. Configure Webhooks (Optional)
+- Set `SBER_MOCK_CALLBACK_URL` to your backend's webhook endpoint (or pass `dynamicCallbackUrl` per order in `register.do` / `registerPreAuth.do`).
+- Match `SBER_MOCK_CALLBACK_FORMAT` (`json` | `json_checksum` | `legacy_hmac`) and `SBER_MOCK_CALLBACK_SECRET` with your webhook verifier.
+
+### 3. Headless CI Flow (Parallel-Safe)
+
+```bash
+# Use a unique orderNumber per test run so parallel CI suites do not collide
+ORDER_NUM="ci-$(date +%s)-$$"
+
+REG_JSON=$(curl -sS -X POST http://127.0.0.1:8080/ecomm/gw/partner/api/v1/register.do \
+  -H 'Content-Type: application/json' \
+  -d "{\"userName\":\"test_merchant\",\"password\":\"test_password\",\"orderNumber\":\"${ORDER_NUM}\",\"amount\":15000,\"returnUrl\":\"https://shop.local/ok\"}")
+
+ORDER_ID=$(printf '%s' "$REG_JSON" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+assert d.get('errorCode') == '0', d
+print(d['orderId'])
+")
+
+# Force payment completion without a browser (or use /decline or /expire)
+curl -sS -X POST "http://127.0.0.1:8080/_mock/orders/${ORDER_ID}/pay" -H 'Content-Type: application/json' -d '{}'
+
+# Verify gateway status (orderStatus: 2 == DEPOSITED)
+curl -sS -X POST http://127.0.0.1:8080/ecomm/gw/partner/api/v1/getOrderStatusExtended.do \
+  -H 'Content-Type: application/json' \
+  -d "{\"userName\":\"test_merchant\",\"password\":\"test_password\",\"orderId\":\"${ORDER_ID}\"}"
+
+# Only call /_mock/reset when your suite owns a dedicated single-tenant mock instance
+```
+
+### 4. Strict `v1.1.13` Rules Checklist
+- **No `null` values in JSON:** omit optional fields instead of passing `null` (`SBER_MOCK_STRICT_NULL=true` rejects nulls in both JSON bodies and decoded `jsonParams`/`orderBundle` form fields with `errorCode: "5"`).
+- **Amounts & expiry:** pass `amount` in minor units (`int > 0`), ensure `orderBundle.cartItems.items[].itemAmount` sums to `amount`, and note that ISO `expirationDate` overrides `sessionTimeoutSecs`.
+- **Required fields on bindings:** `paymentOrderBinding.do` requires non-empty `ip` in addition to `mdOrder` and `bindingId`.
+- **Idempotent retries:** send header `x-idempotencyKey` on retries of `register.do`, `registerPreAuth.do`, `deposit.do`, `reverse.do`, `refund.do`, `decline.do`, and `paymentOrderBinding.do`.
+
+### 5. Trusted-Network Boundary & Control API Hardening
+- `/_mock/*` and `/_ui/` intentionally expose cross-merchant state and reset/override actions for test harnesses. Run only on trusted localhost / private CI networks.
+- On shared Docker/CI networks, set `SBER_MOCK_CONTROL_TOKEN` (sent via `X-Mock-Control-Token` or `Authorization: Bearer`) or disable control endpoints altogether via `SBER_MOCK_CONTROL_API_ENABLED=false`.
+- Optionally set `SBER_MOCK_ALLOWED_CALLBACK_HOSTS=localhost,127.0.0.1,backend` to restrict `dynamicCallbackUrl` targets.
 
 ---
 
@@ -178,7 +236,10 @@ See [.env.example](.env.example).
 | `SBER_MOCK_TTL_ORDERS_SECS` | `86400` | Retention TTL for order directories, streams, and order indexes (`0` disables) |
 | `SBER_MOCK_TTL_BINDINGS_SECS` | `2592000` | Retention TTL for card bindings (`0` disables) |
 | `SBER_MOCK_TTL_TMP_SECS` | `300` | Cleanup age for abandoned `.tmp` files |
-| `SBER_MOCK_LOG_FORMAT` | `pretty` | `pretty` or `json` (always masks passwords, CVC, and PANs) |
+| `SBER_MOCK_ALLOWED_CALLBACK_HOSTS` | *(unset)* | Optional comma-separated host allowlist for `dynamicCallbackUrl` |
+| `SBER_MOCK_CONTROL_API_ENABLED` | `true` | Enable or disable `/_mock/*` state/mutation endpoints (health stays on) |
+| `SBER_MOCK_CONTROL_TOKEN` | *(unset)* | Optional bearer / `X-Mock-Control-Token` secret protecting `/_mock/*` |
+| `SBER_MOCK_LOG_FORMAT` | `pretty` | `pretty` or `json` (masks passwords, CVC, URL tokens, and PANs) |
 | `SBER_MOCK_LOG_LEVEL` | `INFO` | Python logging level |
 
 ---

@@ -50,7 +50,8 @@ def main(argv: list[str] | None = None) -> None:
         settings.port = args.port
     if args.host is not None or args.port is not None:
         if "SBER_MOCK_PUBLIC_BASE_URL" not in os.environ:
-            settings.public_base_url = f"http://{settings.host}:{settings.port}"
+            pub_host = "127.0.0.1" if settings.host in ("0.0.0.0", "::", "") else settings.host
+            settings.public_base_url = f"http://{pub_host}:{settings.port}"
     if args.data_dir is not None:
         settings.data_dir = Path(args.data_dir)
     if args.ephemeral:

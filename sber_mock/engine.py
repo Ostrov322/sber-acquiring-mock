@@ -5,21 +5,33 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hmac
-import json
 import logging
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
-from .cards import PUBLIC_TEST_CARDS, evaluate_binding_profile, evaluate_card
+from .cards import (
+    PUBLIC_TEST_CARDS,
+    evaluate_binding_profile,
+    evaluate_card,
+    is_card_expired,
+)
 from .config import MerchantCredential, Settings
-from .facts import FactStore
+from .facts import (
+    FactStore,
+    hash_key,
+    make_idempotency_key,
+    make_order_number_key,
+)
 from .logging_setup import log_event
 from .models import (
+    STATE_NAMES,
     BindingState,
     OperationRecord,
     OrderState,
@@ -27,6 +39,11 @@ from .models import (
 )
 
 logger = logging.getLogger("sber_mock.engine")
+
+_EXPIRATION_DATE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$"
+)
+_HOT_URL_MAX_LEN = 150
 
 
 @dataclass
@@ -55,39 +72,79 @@ class GatewayEngine:
         return datetime.fromtimestamp(self._now_ms() / 1000.0, tz=timezone.utc)
 
     # ------------------------------------------------------------------
-    # Canonical index key helpers (unambiguous, case-sensitive UTF-8)
+    # Validation helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _order_number_index_key(merchant: str, order_number: str) -> str:
-        return json.dumps([merchant, order_number], ensure_ascii=False, separators=(",", ":"))
-
-    @staticmethod
-    def _idempotency_index_key(
-        merchant: str, endpoint: str, idempotency_key: str | None
-    ) -> str | None:
+    def _idem_digest(idempotency_key: str | None) -> str | None:
         if not idempotency_key:
             return None
-        return json.dumps(
-            [merchant, endpoint, idempotency_key],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        return hash_key(idempotency_key)[:32]
+
+    @staticmethod
+    def _card_fingerprint(
+        merchant: str, client_id: str | None, raw_pan: str, expiration_yyyymm: str
+    ) -> str:
+        digits = "".join(ch for ch in raw_pan if ch.isdigit())
+        return hash_key(f"{merchant}\0{client_id or ''}\0{digits}\0{expiration_yyyymm}")[:24]
+
+    def _validate_http_url(
+        self,
+        url: Any,
+        field_name: str,
+        *,
+        enforce_callback_allowlist: bool = False,
+    ) -> str | None:
+        if not isinstance(url, str) or not url.strip():
+            return f"{field_name} must be a non-empty URL"
+        try:
+            parts = urlsplit(url.strip())
+        except ValueError:
+            return f"Invalid URL in {field_name}"
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
+            return f"{field_name} must be an http(s) URL with a valid host"
+        if enforce_callback_allowlist and self.settings.allowed_callback_hosts:
+            if parts.hostname.lower() not in self.settings.allowed_callback_hosts:
+                return f"{field_name} host is not allowed"
+        return None
+
+    @staticmethod
+    def _parse_expiration_date_ms(raw: Any) -> tuple[int | None, str | None]:
+        if not isinstance(raw, str) or not _EXPIRATION_DATE_RE.fullmatch(raw.strip()):
+            return None, "Invalid expirationDate format (expected YYYY-MM-DDTHH:MM:SS)"
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None, "Invalid expirationDate value"
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000), None
 
     # ------------------------------------------------------------------
     # Pure disk state projection (no in-memory entity caches)
     # ------------------------------------------------------------------
-    def _project_order_dir(
+    def _project_order_dir_with_txns(
         self, odir: Path, *, include_meta: bool = False
-    ) -> OrderState | None:
+    ) -> tuple[OrderState | None, list[tuple[int, dict[str, Any]]]]:
         order_fact = self.store.get(odir, "order")
         if order_fact is None:
-            return None
+            return None, []
 
-        meta_fact = (
-            self.store.get(odir, "meta")
-            if include_meta and order_fact.get("has_meta")
-            else None
+        need_meta = bool(
+            (include_meta and order_fact.get("has_meta")) or order_fact.get("urls_in_meta")
         )
+        meta_fact = self.store.get(odir, "meta") if need_meta else None
+
+        if order_fact.get("urls_in_meta"):
+            return_url = str((meta_fact or {}).get("return_url") or "")
+            fail_url = (meta_fact or {}).get("fail_url")
+            dynamic_callback_url = (meta_fact or {}).get("dynamic_callback_url")
+        else:
+            return_url = str(order_fact.get("return_url") or "")
+            fail_url = order_fact.get("fail_url")
+            dynamic_callback_url = order_fact.get("dynamic_callback_url")
 
         order = OrderState(
             order_id=str(order_fact["key"]),
@@ -96,8 +153,8 @@ class GatewayEngine:
             terminal_id=str(order_fact["terminal_id"]),
             amount=int(order_fact["amount_minor"]),
             currency=str(order_fact.get("currency") or "643"),
-            return_url=str(order_fact["return_url"]),
-            fail_url=order_fact.get("fail_url"),
+            return_url=return_url,
+            fail_url=fail_url,
             two_stage=bool(order_fact["two_stage"]),
             description=str((meta_fact or {}).get("description") or ""),
             language=str((meta_fact or {}).get("language") or "ru"),
@@ -107,7 +164,7 @@ class GatewayEngine:
             ip=(meta_fact or {}).get("ip"),
             json_params=(meta_fact or {}).get("json_params"),
             order_bundle=(meta_fact or {}).get("order_bundle"),
-            dynamic_callback_url=order_fact.get("dynamic_callback_url"),
+            dynamic_callback_url=dynamic_callback_url,
             binding_id=order_fact.get("binding_id"),
             created_at_ms=int(order_fact["created_at_ms"]),
             expires_at_ms=int(order_fact["expires_at_ms"]),
@@ -121,6 +178,7 @@ class GatewayEngine:
                 amount=order.amount,
                 status="SUCCESS",
                 created_at_ms=order.created_at_ms,
+                op_type=None,
             )
         )
 
@@ -136,6 +194,7 @@ class GatewayEngine:
             order.pending_3ds_code = str(acs_fact.get("acs_code") or "111111")
             order.pending_card = {
                 "profile": str(acs_fact.get("profile") or "generic"),
+                "card_fp": str(acs_fact.get("card_fp") or ""),
                 "approved": bool(acs_fact.get("approved", True)),
                 "action_code": int(acs_fact.get("action_code", 0)),
                 "action_description": str(acs_fact.get("action_description") or "Approved"),
@@ -150,6 +209,7 @@ class GatewayEngine:
                     amount=order.amount,
                     status="PENDING",
                     created_at_ms=int(acs_fact["ts_ms"]),
+                    op_type=None,
                 )
             )
 
@@ -178,6 +238,7 @@ class GatewayEngine:
                         created_at_ms=ts_ms,
                         action_code=order.action_code,
                         note=order.action_code_description,
+                        op_type="AUTHORIZATION",
                     )
                 )
             elif outcome == "success":
@@ -207,7 +268,16 @@ class GatewayEngine:
                     order.status = OrderStatusCode.APPROVED
                     order.approved_amount = amt_minor
                     order.operations.append(
-                        OperationRecord("approved", amt_minor, "SUCCESS", ts_ms)
+                        OperationRecord(
+                            operation="approved",
+                            amount=amt_minor,
+                            status="SUCCESS",
+                            created_at_ms=ts_ms,
+                            action_code=0,
+                            op_type="PREAUTHORIZATION",
+                            approval_code=order.approval_code,
+                            reference_number=order.auth_ref_num,
+                        )
                     )
                 else:
                     order.status = OrderStatusCode.DEPOSITED
@@ -215,55 +285,92 @@ class GatewayEngine:
                     order.deposited_amount = amt_minor
                     order.deposited_date_ms = ts_ms
                     order.operations.append(
-                        OperationRecord("deposited", amt_minor, "SUCCESS", ts_ms)
+                        OperationRecord(
+                            operation="deposited",
+                            amount=amt_minor,
+                            status="SUCCESS",
+                            created_at_ms=ts_ms,
+                            action_code=0,
+                            op_type="AUTHORIZATION",
+                            approval_code=order.approval_code,
+                            reference_number=order.auth_ref_num,
+                        )
                     )
 
-        final_fact = self.store.get(odir, "final")
-        if final_fact is not None:
-            f_op = str(final_fact.get("op") or "")
-            f_amount = int(final_fact["amount_minor"])
-            f_ts = int(final_fact["ts_ms"])
-            if f_op == "deposit":
+        txns = self.store.list_numbered(odir, "txn")
+        for _, t_fact in txns:
+            t_op = str(t_fact.get("op") or "")
+            t_amount = int(t_fact["amount_minor"])
+            t_ts = int(t_fact["ts_ms"])
+            if t_op == "deposit":
                 order.status = OrderStatusCode.DEPOSITED
                 if order.approved_amount == 0:
                     order.approved_amount = order.amount
-                order.deposited_amount = f_amount
-                order.deposited_date_ms = f_ts
+                order.deposited_amount = t_amount
+                order.deposited_date_ms = t_ts
                 order.action_code = 0
                 order.action_code_description = "Approved"
                 order.operations.append(
-                    OperationRecord("deposited", f_amount, "SUCCESS", f_ts)
+                    OperationRecord(
+                        operation="deposited",
+                        amount=t_amount,
+                        status="SUCCESS",
+                        created_at_ms=t_ts,
+                        action_code=0,
+                        op_type="COMPLETION",
+                        approval_code=order.approval_code,
+                        reference_number=order.auth_ref_num,
+                    )
                 )
-            elif f_op == "reverse":
-                if f_amount >= max(order.deposited_amount, order.approved_amount):
+            elif t_op == "reverse":
+                if t_amount >= max(order.deposited_amount, order.approved_amount):
                     order.status = OrderStatusCode.REVERSED
                     order.approved_amount = 0
                     order.deposited_amount = 0
                 else:
                     if order.deposited_amount > 0:
-                        order.deposited_amount = max(0, order.deposited_amount - f_amount)
+                        order.deposited_amount = max(0, order.deposited_amount - t_amount)
                     else:
-                        order.approved_amount = max(0, order.approved_amount - f_amount)
+                        order.approved_amount = max(0, order.approved_amount - t_amount)
                     if order.deposited_amount == 0 and order.approved_amount == 0:
                         order.status = OrderStatusCode.REVERSED
                 order.action_code = 0
                 order.action_code_description = "Reversed"
                 order.operations.append(
-                    OperationRecord("reversed", f_amount, "SUCCESS", f_ts)
+                    OperationRecord(
+                        operation="reversed",
+                        amount=t_amount,
+                        status="SUCCESS",
+                        created_at_ms=t_ts,
+                        action_code=0,
+                        op_type="REVERSAL",
+                        reference_number=order.auth_ref_num,
+                    )
+                )
+            elif t_op == "refund":
+                order.status = OrderStatusCode.REFUNDED
+                order.refunded_amount += t_amount
+                order.refunded_date_ms = t_ts
+                order.action_code = 0
+                order.action_code_description = "Refunded"
+                order.operations.append(
+                    OperationRecord(
+                        operation="refunded",
+                        amount=t_amount,
+                        status="SUCCESS",
+                        created_at_ms=t_ts,
+                        action_code=0,
+                        op_type="REFUND",
+                        reference_number=order.auth_ref_num,
+                    )
                 )
 
-        for _, r_fact in self.store.list_numbered(odir, "refund"):
-            r_amount = int(r_fact["amount_minor"])
-            r_ts = int(r_fact["ts_ms"])
-            order.status = OrderStatusCode.REFUNDED
-            order.refunded_amount += r_amount
-            order.refunded_date_ms = r_ts
-            order.action_code = 0
-            order.action_code_description = "Refunded"
-            order.operations.append(
-                OperationRecord("refunded", r_amount, "SUCCESS", r_ts)
-            )
+        return order, txns
 
+    def _project_order_dir(
+        self, odir: Path, *, include_meta: bool = False
+    ) -> OrderState | None:
+        order, _ = self._project_order_dir_with_txns(odir, include_meta=include_meta)
         return order
 
     def _load_order(
@@ -290,6 +397,7 @@ class GatewayEngine:
             expiry_date=str(fact["expiry_date"]),
             payment_system=str(fact["payment_system"]),
             card_profile=str(fact.get("card_profile") or "generic"),
+            card_fingerprint=str(fact.get("card_fingerprint") or ""),
             active=active,
             created_at_ms=int(fact.get("ts_ms") or 0),
             initial_order_id=fact.get("initial_order_id"),
@@ -317,7 +425,7 @@ class GatewayEngine:
         cred = self.settings.merchants.get(username)
         if cred is None:
             return None
-        if hmac.compare_digest(cred.password, password):
+        if hmac.compare_digest(cred.password.encode("utf-8"), password.encode("utf-8")):
             return cred
         return None
 
@@ -339,21 +447,19 @@ class GatewayEngine:
             return None
         return url, self.settings.callback_format
 
-    def _create_outbox(
+    def _write_outbox_from_fact(
         self,
         order: OrderState,
         outbox_name: str,
         operation: str,
         status: int,
+        delivery_id: str,
+        fmt: str,
         now_ms: int,
         *,
         mode: str = "at_least_once",
     ) -> tuple[str, str] | None:
-        target = self._resolve_callback_url_and_fmt(order)
-        if not target:
-            return None
-        url, fmt = target
-        delivery_id = str(uuid.uuid4())
+        url_source = "order" if order.dynamic_callback_url else "default"
         created, actual = self.store.create_outbox_intent(
             order.order_id,
             outbox_name,
@@ -363,7 +469,7 @@ class GatewayEngine:
                 "merchant": order.merchant,
                 "operation": operation,
                 "status": status,
-                "url": url,
+                "url_source": url_source,
                 "fmt": fmt,
                 "mode": mode,
                 "max_tries": 1 if mode == "at_most_once" else self.settings.callback_retries,
@@ -379,7 +485,8 @@ class GatewayEngine:
                 {"order_id": order.order_id, "outbox_name": outbox_name},
                 ts_ms=now_ms,
             )
-        return (order.order_id, outbox_name) if created else None
+            return (order.order_id, outbox_name)
+        return None
 
     def _expire_if_needed(
         self, order: OrderState, *, include_meta: bool = False
@@ -387,6 +494,8 @@ class GatewayEngine:
         if order.status in (OrderStatusCode.CREATED, OrderStatusCode.ACS_PENDING):
             now_ms = self._now_ms()
             if now_ms > order.expires_at_ms:
+                cb_target = self._resolve_callback_url_and_fmt(order)
+                cb_delivery_id = str(uuid.uuid4()) if cb_target else None
                 created, _ = self.store.put_order_fact(
                     order.order_id,
                     "confirmed",
@@ -395,6 +504,9 @@ class GatewayEngine:
                         "action_code": -2007,
                         "description": "Order payment session expired",
                         "ts_ms": now_ms,
+                        "cb_expected": True if cb_target else None,
+                        "cb_delivery_id": cb_delivery_id,
+                        "cb_fmt": cb_target[1] if cb_target else None,
                     },
                     ts_ms=now_ms,
                 )
@@ -413,10 +525,18 @@ class GatewayEngine:
                         order_number=order.order_number,
                         merchant=order.merchant,
                     )
-                    intent = self._create_outbox(
-                        updated, "cb_expired", "declinedByTimeout", 0, now_ms
-                    )
-                    return True, updated, ([intent] if intent else [])
+                    if cb_target and cb_delivery_id:
+                        intent = self._write_outbox_from_fact(
+                            updated,
+                            "cb_expired",
+                            "declinedByTimeout",
+                            0,
+                            cb_delivery_id,
+                            cb_target[1],
+                            now_ms,
+                        )
+                        return True, updated, ([intent] if intent else [])
+                    return True, updated, []
                 return updated.status == OrderStatusCode.DECLINED, updated, []
         return False, order, []
 
@@ -472,7 +592,7 @@ class GatewayEngine:
         elif isinstance(order_number, str) and order_number:
             idx = self.store.get_index(
                 "order_number",
-                self._order_number_index_key(merchant, order_number),
+                make_order_number_key(merchant, order_number),
             )
             if idx:
                 order = self._load_order(
@@ -491,15 +611,46 @@ class GatewayEngine:
         return order, None
 
     def _save_idempotency(
-        self, idem_key: str | None, response: dict[str, Any], now_ms: int
+        self,
+        idem_key: str | None,
+        order_id: str,
+        response: dict[str, Any],
+        now_ms: int,
     ) -> None:
         if idem_key is not None:
             self.store.put_index_once(
                 "idempotency",
                 idem_key,
-                {"response": response},
+                {"order_id": order_id, "response": response},
                 ts_ms=now_ms,
             )
+
+    def _recover_register_idempotency(
+        self,
+        existing_order_id: str,
+        *,
+        two_stage: bool,
+        idem_key: str | None,
+        idem_hash: str | None,
+        now_ms: int,
+    ) -> dict[str, Any] | None:
+        if not idem_key or not idem_hash:
+            return None
+        fact = self.store.get_order_fact(existing_order_id, "order")
+        if (
+            fact is not None
+            and fact.get("idem_hash") == idem_hash
+            and bool(fact.get("two_stage")) == two_stage
+        ):
+            rebuilt = {
+                "errorCode": "0",
+                "errorMessage": "Success",
+                "orderId": existing_order_id,
+                "formUrl": f"{self.settings.public_base_url}/pp/pay?orderId={existing_order_id}",
+            }
+            self._save_idempotency(idem_key, existing_order_id, rebuilt, now_ms)
+            return rebuilt
+        return None
 
     # ------------------------------------------------------------------
     # Gateway endpoints
@@ -516,46 +667,90 @@ class GatewayEngine:
             return self._auth_error()
 
         endpoint = "registerPreAuth" if two_stage else "register"
-        idem_key = self._idempotency_index_key(cred.username, endpoint, idempotency_key)
+        idem_key = (
+            make_idempotency_key(cred.username, endpoint, idempotency_key)
+            if idempotency_key
+            else None
+        )
+        idem_hash = self._idem_digest(idempotency_key)
         if idem_key is not None:
             cached = self.store.get_index("idempotency", idem_key)
             if cached is not None:
                 return EngineResult(response=dict(cached["response"]), outbox_intents=[])
 
         order_number = params.get("orderNumber")
-        return_url = params.get("returnUrl")
+        return_url_raw = params.get("returnUrl")
         amount_raw = params.get("amount")
 
         if not isinstance(order_number, str) or not order_number.strip():
             return EngineResult({"errorCode": "4", "errorMessage": "orderNumber is required"}, [])
-        if not isinstance(return_url, str) or not return_url.strip():
+        if not isinstance(return_url_raw, str) or not return_url_raw.strip():
             return EngineResult({"errorCode": "4", "errorMessage": "returnUrl is required"}, [])
+        url_err = self._validate_http_url(return_url_raw, "returnUrl")
+        if url_err:
+            return EngineResult({"errorCode": "5", "errorMessage": url_err}, [])
+        return_url = return_url_raw.strip()
+
+        fail_url: str | None = None
+        if "failUrl" in params and params["failUrl"] != "":
+            fail_err = self._validate_http_url(params["failUrl"], "failUrl")
+            if fail_err:
+                return EngineResult({"errorCode": "5", "errorMessage": fail_err}, [])
+            fail_url = str(params["failUrl"]).strip()
+
+        dyn_cb_url: str | None = None
+        if "dynamicCallbackUrl" in params and params["dynamicCallbackUrl"] != "":
+            cb_err = self._validate_http_url(
+                params["dynamicCallbackUrl"],
+                "dynamicCallbackUrl",
+                enforce_callback_allowlist=True,
+            )
+            if cb_err:
+                return EngineResult({"errorCode": "5", "errorMessage": cb_err}, [])
+            dyn_cb_url = str(params["dynamicCallbackUrl"]).strip()
+
         if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw <= 0:
             return EngineResult(
                 {"errorCode": "5", "errorMessage": "Error, value of the request parameter: amount"},
                 [],
             )
 
-        session_timeout = params.get("sessionTimeoutSecs", 1200)
-        if isinstance(session_timeout, bool) or not isinstance(session_timeout, int) or session_timeout <= 0:
-            return EngineResult({"errorCode": "5", "errorMessage": "Invalid sessionTimeoutSecs"}, [])
+        now_ms = self._now_ms()
+        if "expirationDate" in params and params["expirationDate"] != "":
+            expires_at_ms, exp_err = self._parse_expiration_date_ms(params["expirationDate"])
+            if exp_err or expires_at_ms is None:
+                return EngineResult({"errorCode": "5", "errorMessage": exp_err or "Invalid expirationDate"}, [])
+        else:
+            session_timeout = params.get("sessionTimeoutSecs", 1200)
+            if isinstance(session_timeout, bool) or not isinstance(session_timeout, int) or session_timeout <= 0:
+                return EngineResult({"errorCode": "5", "errorMessage": "Invalid sessionTimeoutSecs"}, [])
+            expires_at_ms = now_ms + session_timeout * 1000
 
         bundle_err = self._validate_order_bundle(params.get("orderBundle"), amount_raw)
         if bundle_err:
             return EngineResult({"errorCode": "5", "errorMessage": bundle_err}, [])
 
-        ord_num_key = self._order_number_index_key(cred.username, order_number)
-        if self.store.get_index("order_number", ord_num_key) is not None:
+        ord_num_key = make_order_number_key(cred.username, order_number)
+        existing_idx = self.store.get_index("order_number", ord_num_key)
+        if existing_idx is not None:
             if idem_key is not None:
                 cached = self.store.get_index("idempotency", idem_key)
                 if cached is not None:
                     return EngineResult(response=dict(cached["response"]), outbox_intents=[])
+                recovered = self._recover_register_idempotency(
+                    str(existing_idx["order_id"]),
+                    two_stage=two_stage,
+                    idem_key=idem_key,
+                    idem_hash=idem_hash,
+                    now_ms=now_ms,
+                )
+                if recovered is not None:
+                    return EngineResult(response=recovered, outbox_intents=[])
             return EngineResult(
                 {"errorCode": "1", "errorMessage": "Order with this orderNumber is already registered"},
                 [],
             )
 
-        now_ms = self._now_ms()
         order_id = str(uuid.uuid4())
         description = str(params.get("description") or "")
         language = str(params.get("language") or "ru")
@@ -565,8 +760,10 @@ class GatewayEngine:
         json_params = params.get("jsonParams") if isinstance(params.get("jsonParams"), dict) else None
         order_bundle = params.get("orderBundle") if isinstance(params.get("orderBundle"), dict) else None
 
+        urls_in_meta = len(return_url) + len(fail_url or "") + len(dyn_cb_url or "") > _HOT_URL_MAX_LEN
         has_meta = bool(
-            description
+            urls_in_meta
+            or description
             or language != "ru"
             or email
             or phone
@@ -588,9 +785,15 @@ class GatewayEngine:
                     "ip": ip,
                     "json_params": json_params,
                     "order_bundle": order_bundle,
+                    "return_url": return_url if urls_in_meta else None,
+                    "fail_url": fail_url if urls_in_meta else None,
+                    "dynamic_callback_url": dyn_cb_url if urls_in_meta else None,
                 },
                 ts_ms=now_ms,
             )
+
+        cb_url_resolved = dyn_cb_url or cred.callback_url or self.settings.callback_url
+        cb_delivery_id = str(uuid.uuid4()) if cb_url_resolved else None
 
         self.store.put_order_fact(
             order_id,
@@ -601,20 +804,25 @@ class GatewayEngine:
                 "terminal_id": cred.terminal_id,
                 "amount_minor": amount_raw,
                 "currency": str(params.get("currency") or "643"),
-                "return_url": return_url,
-                "fail_url": params.get("failUrl"),
+                "return_url": None if urls_in_meta else return_url,
+                "fail_url": None if urls_in_meta else fail_url,
+                "dynamic_callback_url": None if urls_in_meta else dyn_cb_url,
                 "two_stage": two_stage,
                 "client_id": params.get("clientId"),
-                "dynamic_callback_url": params.get("dynamicCallbackUrl"),
                 "binding_id": params.get("bindingId"),
                 "created_at_ms": now_ms,
-                "expires_at_ms": now_ms + session_timeout * 1000,
+                "expires_at_ms": expires_at_ms,
                 "has_meta": True if has_meta else None,
+                "urls_in_meta": True if urls_in_meta else None,
+                "idem_hash": idem_hash,
+                "cb_expected": True if cb_url_resolved else None,
+                "cb_delivery_id": cb_delivery_id,
+                "cb_fmt": self.settings.callback_format if cb_url_resolved else None,
             },
             ts_ms=now_ms,
         )
 
-        claimed, _ = self.store.put_index_once(
+        claimed, actual_idx = self.store.put_index_once(
             "order_number",
             ord_num_key,
             {"order_id": order_id, "merchant": cred.username},
@@ -626,6 +834,15 @@ class GatewayEngine:
                 cached = self.store.get_index("idempotency", idem_key)
                 if cached is not None:
                     return EngineResult(response=dict(cached["response"]), outbox_intents=[])
+                recovered = self._recover_register_idempotency(
+                    str(actual_idx["order_id"]),
+                    two_stage=two_stage,
+                    idem_key=idem_key,
+                    idem_hash=idem_hash,
+                    now_ms=now_ms,
+                )
+                if recovered is not None:
+                    return EngineResult(response=recovered, outbox_intents=[])
             return EngineResult(
                 {"errorCode": "1", "errorMessage": "Order with this orderNumber is already registered"},
                 [],
@@ -641,8 +858,20 @@ class GatewayEngine:
             "orderId": order_id,
             "formUrl": f"{self.settings.public_base_url}/pp/pay?orderId={order_id}",
         }
-        intent = self._create_outbox(order, "cb_created", "created", 1, now_ms)
-        self._save_idempotency(idem_key, response, now_ms)
+        intents: list[tuple[str, str]] = []
+        if cb_url_resolved and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                order,
+                "cb_created",
+                "created",
+                1,
+                cb_delivery_id,
+                self.settings.callback_format,
+                now_ms,
+            )
+            if intent:
+                intents.append(intent)
+        self._save_idempotency(idem_key, order_id, response, now_ms)
         log_event(
             logger,
             logging.INFO,
@@ -654,7 +883,7 @@ class GatewayEngine:
             amount=amount_raw,
             two_stage=two_stage,
         )
-        return EngineResult(response=response, outbox_intents=[intent] if intent else [])
+        return EngineResult(response=response, outbox_intents=intents)
 
     def get_order_status_extended(self, params: dict[str, Any]) -> EngineResult:
         cred = self.authenticate(params.get("userName"), params.get("password"))
@@ -675,9 +904,23 @@ class GatewayEngine:
 
         _, order, intents = self._expire_if_needed(order, include_meta=True)
 
-        from .models import STATE_NAMES
-
         payment_state = STATE_NAMES.get(order.status, "CREATED")
+        api_operations = []
+        for op in order.operations:
+            if op.op_type is None:
+                continue
+            item: dict[str, Any] = {
+                "date": op.created_at_ms,
+                "type": op.op_type,
+                "amount": op.amount,
+                "actionCode": op.action_code,
+            }
+            if op.reference_number:
+                item["referenceNumber"] = op.reference_number
+            if op.approval_code:
+                item["approvalCode"] = op.approval_code
+            api_operations.append(item)
+
         payload: dict[str, Any] = {
             "errorCode": "0",
             "errorMessage": "Success",
@@ -695,16 +938,7 @@ class GatewayEngine:
                 "depositedAmount": order.deposited_amount,
                 "refundedAmount": order.refunded_amount,
             },
-            "operations": [
-                {
-                    "operation": op.operation,
-                    "amount": op.amount,
-                    "status": op.status,
-                    "createdAt": op.created_at_ms,
-                    "actionCode": op.action_code,
-                }
-                for op in order.operations
-            ],
+            "operations": api_operations,
         }
         if order.description:
             payload["orderDescription"] = order.description
@@ -743,52 +977,35 @@ class GatewayEngine:
 
         return EngineResult(response=payload, outbox_intents=intents)
 
-    def _resolve_or_create_binding(
+    def _choose_binding_id(
         self,
         order: OrderState,
         *,
         masked_pan: str,
         expiration_yyyymm: str,
-        payment_system: str,
         card_profile: str,
-        now_ms: int,
-    ) -> str | None:
+        card_fp: str,
+    ) -> tuple[str | None, bool]:
+        """Select existing matching active binding or allocate a new binding ID (pure read)."""
         if order.binding_id:
-            return order.binding_id
+            return order.binding_id, False
         if not order.client_id:
-            return None
+            return None, False
 
-        existing = next(
-            (
-                b
-                for b in self.list_bindings()
-                if b.merchant == order.merchant
-                and b.client_id == order.client_id
-                and b.masked_pan == masked_pan
-                and b.active
-            ),
-            None,
-        )
-        if existing:
-            return existing.binding_id
+        for b in self.list_bindings():
+            if b.merchant != order.merchant or b.client_id != order.client_id or not b.active:
+                continue
+            if b.card_fingerprint and card_fp:
+                if b.card_fingerprint == card_fp:
+                    return b.binding_id, False
+            elif (
+                b.masked_pan == masked_pan
+                and b.expiry_date == expiration_yyyymm
+                and b.card_profile == card_profile
+            ):
+                return b.binding_id, False
 
-        binding_id = str(uuid.uuid4())
-        self.store.put_index_once(
-            "binding",
-            binding_id,
-            {
-                "merchant": order.merchant,
-                "client_id": order.client_id,
-                "masked_pan": masked_pan,
-                "expiry_date": expiration_yyyymm,
-                "payment_system": payment_system,
-                "card_profile": card_profile,
-                "initial_order_id": order.order_id,
-                "ts_ms": now_ms,
-            },
-            ts_ms=now_ms,
-        )
-        return binding_id
+        return str(uuid.uuid4()), True
 
     def _complete_payment(
         self,
@@ -799,30 +1016,36 @@ class GatewayEngine:
         payment_system: str,
         cardholder_name: str | None,
         card_profile: str | None,
+        card_fp: str,
         eci: int,
         explicit_binding_id: str | None = None,
-    ) -> tuple[bool, OrderState, list[tuple[str, str]]]:
+        idem_hash: str | None = None,
+        used_binding: bool = False,
+    ) -> tuple[bool, OrderState, list[tuple[str, str]], dict[str, Any]]:
         now_ms = self._now_ms()
         approval_code = f"{random.randint(100000, 999999)}"
         auth_ref_num = f"{random.randint(10**11, 10**12 - 1)}"
 
+        should_create_binding = False
         if explicit_binding_id:
             binding_id: str | None = explicit_binding_id
         elif card_profile is not None:
-            binding_id = self._resolve_or_create_binding(
+            binding_id, should_create_binding = self._choose_binding_id(
                 order,
                 masked_pan=masked_pan,
                 expiration_yyyymm=expiration_yyyymm,
-                payment_system=payment_system,
                 card_profile=card_profile,
-                now_ms=now_ms,
+                card_fp=card_fp,
             )
         else:
             binding_id = order.binding_id
 
         op_name = "approved" if order.two_stage else "deposited"
         outbox_name = "cb_approved" if order.two_stage else "cb_deposited"
-        created, _ = self.store.put_order_fact(
+        cb_target = self._resolve_callback_url_and_fmt(order)
+        cb_delivery_id = str(uuid.uuid4()) if cb_target else None
+
+        created, actual_confirmed = self.store.put_order_fact(
             order.order_id,
             "confirmed",
             {
@@ -837,13 +1060,37 @@ class GatewayEngine:
                 "cardholder_name": cardholder_name,
                 "eci": eci,
                 "binding_id": binding_id,
+                "idem_hash": idem_hash,
+                "used_binding": True if used_binding else None,
                 "ts_ms": now_ms,
+                "cb_expected": True if cb_target else None,
+                "cb_delivery_id": cb_delivery_id,
+                "cb_fmt": cb_target[1] if cb_target else None,
             },
             ts_ms=now_ms,
         )
         updated = self._load_order(order.order_id) or order
         if not created:
-            return False, updated, []
+            return False, updated, [], actual_confirmed
+
+        # Publish new binding ONLY AFTER confirmed.json wins the race.
+        if should_create_binding and binding_id and order.client_id and card_profile is not None:
+            self.store.put_index_once(
+                "binding",
+                binding_id,
+                {
+                    "merchant": order.merchant,
+                    "client_id": order.client_id,
+                    "masked_pan": masked_pan,
+                    "expiry_date": expiration_yyyymm,
+                    "payment_system": payment_system,
+                    "card_profile": card_profile,
+                    "card_fingerprint": card_fp,
+                    "initial_order_id": order.order_id,
+                    "ts_ms": now_ms,
+                },
+                ts_ms=now_ms,
+            )
 
         if not order.two_stage:
             self.store.clear_processing(order.order_id)
@@ -858,8 +1105,14 @@ class GatewayEngine:
             amount=order.amount,
             pan=masked_pan,
         )
-        intent = self._create_outbox(updated, outbox_name, op_name, 1, now_ms)
-        return True, updated, ([intent] if intent else [])
+        intents: list[tuple[str, str]] = []
+        if cb_target and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                updated, outbox_name, op_name, 1, cb_delivery_id, cb_target[1], now_ms
+            )
+            if intent:
+                intents.append(intent)
+        return True, updated, intents, actual_confirmed
 
     def submit_card_payment(
         self,
@@ -882,7 +1135,13 @@ class GatewayEngine:
                 "actionCode": order.action_code,
                 "errorMessage": order.action_code_description,
             }
-        if order.status not in (OrderStatusCode.CREATED, OrderStatusCode.ACS_PENDING):
+        if order.status == OrderStatusCode.ACS_PENDING:
+            return "error", [], {
+                "errorCode": "7",
+                "errorMessage": "3-D Secure challenge is already in progress",
+                "acsUrl": f"{self.settings.public_base_url}/pp/3ds?orderId={order.order_id}",
+            }
+        if order.status != OrderStatusCode.CREATED:
             return "error", [], {"errorCode": "7", "errorMessage": "Order already processed"}
 
         ev = evaluate_card(pan, expiration, cvc, order.amount, now=self._now_dt())
@@ -893,8 +1152,14 @@ class GatewayEngine:
             }
 
         now_ms = self._now_ms()
+        card_fp = (
+            self._card_fingerprint(order.merchant, order.client_id, pan, ev.expiration_yyyymm)
+            if order.client_id
+            else ""
+        )
+
         if ev.requires_3ds:
-            self.store.put_order_fact(
+            created_acs, _ = self.store.put_order_fact(
                 order.order_id,
                 "acs",
                 {
@@ -904,6 +1169,7 @@ class GatewayEngine:
                     "cardholder_name": cardholder,
                     "acs_code": ev.acs_code or "111111",
                     "profile": ev.profile_id,
+                    "card_fp": card_fp,
                     "approved": ev.approved,
                     "action_code": ev.action_code,
                     "action_description": ev.action_description,
@@ -911,11 +1177,19 @@ class GatewayEngine:
                 },
                 ts_ms=now_ms,
             )
+            if not created_acs:
+                return "error", [], {
+                    "errorCode": "7",
+                    "errorMessage": "3-D Secure challenge is already in progress",
+                    "acsUrl": f"{self.settings.public_base_url}/pp/3ds?orderId={order.order_id}",
+                }
             return "3ds", [], {
                 "acsUrl": f"{self.settings.public_base_url}/pp/3ds?orderId={order.order_id}"
             }
 
         if not ev.approved:
+            cb_target = self._resolve_callback_url_and_fmt(order)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
             created, _ = self.store.put_order_fact(
                 order.order_id,
                 "confirmed",
@@ -927,6 +1201,9 @@ class GatewayEngine:
                     "card_expiration": ev.expiration_yyyymm,
                     "payment_system": ev.payment_system,
                     "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
                 },
                 ts_ms=now_ms,
             )
@@ -939,19 +1216,26 @@ class GatewayEngine:
                     }
                 return "error", [], {"errorCode": "7", "errorMessage": "Order already processed"}
             self.store.clear_processing(order.order_id)
-            intent = self._create_outbox(order, "cb_declined", "declined", 0, now_ms)
-            return "declined", ([intent] if intent else []), {
+            intents: list[tuple[str, str]] = []
+            if cb_target and cb_delivery_id:
+                intent = self._write_outbox_from_fact(
+                    order, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+                )
+                if intent:
+                    intents.append(intent)
+            return "declined", intents, {
                 "actionCode": ev.action_code,
                 "errorMessage": ev.action_description,
             }
 
-        created, updated, intents = self._complete_payment(
+        created, updated, intents, _ = self._complete_payment(
             order,
             masked_pan=ev.masked_pan,
             expiration_yyyymm=ev.expiration_yyyymm,
             payment_system=ev.payment_system,
             cardholder_name=cardholder,
             card_profile=ev.profile_id,
+            card_fp=card_fp,
             eci=5,
         )
         if not created:
@@ -990,6 +1274,8 @@ class GatewayEngine:
                 if cancelled
                 else "3-D Secure authentication failed"
             )
+            cb_target = self._resolve_callback_url_and_fmt(order)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
             created, _ = self.store.put_order_fact(
                 order.order_id,
                 "confirmed",
@@ -1001,19 +1287,30 @@ class GatewayEngine:
                     "card_expiration": pending["expiration_yyyymm"],
                     "payment_system": pending["payment_system"],
                     "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
                 },
                 ts_ms=now_ms,
             )
             if not created:
                 return "error", [], {"errorMessage": "Order already processed"}
             self.store.clear_processing(order.order_id)
-            intent = self._create_outbox(order, "cb_declined", "declined", 0, now_ms)
-            return "declined", ([intent] if intent else []), {
+            intents: list[tuple[str, str]] = []
+            if cb_target and cb_delivery_id:
+                intent = self._write_outbox_from_fact(
+                    order, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+                )
+                if intent:
+                    intents.append(intent)
+            return "declined", intents, {
                 "actionCode": code,
                 "errorMessage": desc,
             }
 
         if not pending["approved"]:
+            cb_target = self._resolve_callback_url_and_fmt(order)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
             created, _ = self.store.put_order_fact(
                 order.order_id,
                 "confirmed",
@@ -1025,37 +1322,61 @@ class GatewayEngine:
                     "card_expiration": pending["expiration_yyyymm"],
                     "payment_system": pending["payment_system"],
                     "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
                 },
                 ts_ms=now_ms,
             )
             if not created:
                 return "error", [], {"errorMessage": "Order already processed"}
             self.store.clear_processing(order.order_id)
-            intent = self._create_outbox(order, "cb_declined", "declined", 0, now_ms)
-            return "declined", ([intent] if intent else []), {
+            intents = []
+            if cb_target and cb_delivery_id:
+                intent = self._write_outbox_from_fact(
+                    order, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+                )
+                if intent:
+                    intents.append(intent)
+            return "declined", intents, {
                 "actionCode": pending["action_code"],
                 "errorMessage": pending["action_description"],
             }
 
-        created, updated, intents = self._complete_payment(
+        created, updated, intents, _ = self._complete_payment(
             order,
             masked_pan=str(pending["masked_pan"]),
             expiration_yyyymm=str(pending["expiration_yyyymm"]),
             payment_system=str(pending["payment_system"]),
             cardholder_name=pending.get("cardholder_name"),
             card_profile=str(pending.get("profile") or "generic"),
+            card_fp=str(pending.get("card_fp") or ""),
             eci=2,
         )
         if not created:
             return "error", [], {"errorMessage": "Order already processed"}
         return "paid", intents, {"orderStatus": int(updated.status)}
 
-    def deposit(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
+    # ------------------------------------------------------------------
+    # Unified lock-free CAS balance transitions (deposit / reverse / refund)
+    # ------------------------------------------------------------------
+    def _execute_txn(
+        self,
+        params: dict[str, Any],
+        *,
+        op_kind: str,
+        idempotency_key: str | None = None,
+    ) -> EngineResult:
         cred = self.authenticate(params.get("userName"), params.get("password"))
         if not cred:
             return self._auth_error()
 
-        idem_key = self._idempotency_index_key(cred.username, "deposit", idempotency_key)
+        idem_key = (
+            make_idempotency_key(cred.username, op_kind, idempotency_key)
+            if idempotency_key
+            else None
+        )
+        idem_hash = self._idem_digest(idempotency_key)
         if idem_key is not None:
             cached = self.store.get_index("idempotency", idem_key)
             if cached is not None:
@@ -1066,187 +1387,165 @@ class GatewayEngine:
             return EngineResult(err or {"errorCode": "6", "errorMessage": "Order not found"}, [])
 
         amount_raw = params.get("amount")
-        if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw < 0:
-            return EngineResult({"errorCode": "5", "errorMessage": "Invalid deposit amount"}, [])
-
-        if order.status != OrderStatusCode.APPROVED:
-            return EngineResult(
-                {"errorCode": "7", "errorMessage": "Order cannot be deposited in current state"},
-                [],
-            )
-
-        deposit_amount = order.approved_amount if amount_raw == 0 else amount_raw
-        if deposit_amount > order.approved_amount:
-            return EngineResult(
-                {"errorCode": "5", "errorMessage": "Deposit amount exceeds approved amount"},
-                [],
-            )
-
-        now_ms = self._now_ms()
-        created, _ = self.store.put_order_fact(
-            order.order_id,
-            "final",
-            {"op": "deposit", "amount_minor": deposit_amount, "ts_ms": now_ms},
-            ts_ms=now_ms,
-        )
-        if not created:
-            return EngineResult(
-                {"errorCode": "7", "errorMessage": "Order cannot be deposited in current state"},
-                [],
-            )
-
-        self.store.clear_processing(order.order_id)
-        response = {"errorCode": "0", "errorMessage": "Success"}
-        intent = self._create_outbox(order, "cb_deposited", "deposited", 1, now_ms)
-        self._save_idempotency(idem_key, response, now_ms)
-        log_event(
-            logger,
-            logging.INFO,
-            "order.deposit",
-            pid=os.getpid(),
-            merchant=cred.username,
-            order_id=order.order_id,
-            amount=deposit_amount,
-        )
-        return EngineResult(response=response, outbox_intents=[intent] if intent else [])
-
-    def reverse(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
-        cred = self.authenticate(params.get("userName"), params.get("password"))
-        if not cred:
-            return self._auth_error()
-
-        idem_key = self._idempotency_index_key(cred.username, "reverse", idempotency_key)
-        if idem_key is not None:
-            cached = self.store.get_index("idempotency", idem_key)
-            if cached is not None:
-                return EngineResult(response=dict(cached["response"]), outbox_intents=[])
-
-        order, err = self._find_order_for_merchant(cred.username, params.get("orderId"))
-        if err or order is None:
-            return EngineResult(err or {"errorCode": "6", "errorMessage": "Order not found"}, [])
-
-        if order.status not in (OrderStatusCode.APPROVED, OrderStatusCode.DEPOSITED) or order.refunded_amount > 0:
-            return EngineResult(
-                {"errorCode": "7", "errorMessage": "Order cannot be reversed in current state"},
-                [],
-            )
-
-        available = (
-            order.deposited_amount
-            if order.status == OrderStatusCode.DEPOSITED
-            else order.approved_amount
-        )
-        amount_raw = params.get("amount")
-        if amount_raw is None:
-            rev_amount = available
-        else:
+        if op_kind == "deposit":
+            if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw < 0:
+                return EngineResult({"errorCode": "5", "errorMessage": "Invalid deposit amount"}, [])
+        elif op_kind == "reverse":
+            if amount_raw is not None:
+                if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw <= 0:
+                    return EngineResult({"errorCode": "5", "errorMessage": "Invalid reverse amount"}, [])
+        elif op_kind == "refund":
             if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw <= 0:
-                return EngineResult({"errorCode": "5", "errorMessage": "Invalid reverse amount"}, [])
-            if amount_raw > available:
-                return EngineResult(
-                    {"errorCode": "5", "errorMessage": "Reverse amount exceeds available balance"},
-                    [],
-                )
-            rev_amount = amount_raw
+                return EngineResult({"errorCode": "5", "errorMessage": "Invalid refund amount"}, [])
 
-        now_ms = self._now_ms()
-        created, _ = self.store.put_order_fact(
-            order.order_id,
-            "final",
-            {"op": "reverse", "amount_minor": rev_amount, "ts_ms": now_ms},
-            ts_ms=now_ms,
-        )
-        if not created:
-            return EngineResult(
-                {"errorCode": "7", "errorMessage": "Order cannot be reversed in current state"},
-                [],
-            )
-
-        self.store.clear_processing(order.order_id)
-        response = {"errorCode": "0", "errorMessage": "Success"}
-        intent = self._create_outbox(order, "cb_reversed", "reversed", 1, now_ms)
-        self._save_idempotency(idem_key, response, now_ms)
-        log_event(
-            logger,
-            logging.INFO,
-            "order.reverse",
-            pid=os.getpid(),
-            merchant=cred.username,
-            order_id=order.order_id,
-            amount=rev_amount,
-        )
-        return EngineResult(response=response, outbox_intents=[intent] if intent else [])
-
-    def refund(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
-        cred = self.authenticate(params.get("userName"), params.get("password"))
-        if not cred:
-            return self._auth_error()
-
-        idem_key = self._idempotency_index_key(cred.username, "refund", idempotency_key)
-        if idem_key is not None:
-            cached = self.store.get_index("idempotency", idem_key)
-            if cached is not None:
-                return EngineResult(response=dict(cached["response"]), outbox_intents=[])
-
-        order, err = self._find_order_for_merchant(cred.username, params.get("orderId"))
-        if err or order is None:
-            return EngineResult(err or {"errorCode": "6", "errorMessage": "Order not found"}, [])
-
-        amount_raw = params.get("amount")
-        if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw <= 0:
-            return EngineResult({"errorCode": "5", "errorMessage": "Invalid refund amount"}, [])
-
-        if order.status not in (OrderStatusCode.DEPOSITED, OrderStatusCode.REFUNDED):
-            return EngineResult(
-                {"errorCode": "7", "errorMessage": "Order must be deposited before refund"},
-                [],
-            )
-
-        # Lock-free CAS loop over numbered refund-<n>.json facts so concurrent processes never over-refund.
         odir = self.store.order_dir(order.order_id)
-        refund_n = 1
         now_ms = self._now_ms()
-        while True:
-            refunds = self.store.list_numbered(odir, "refund")
-            already_refunded = sum(int(item["amount_minor"]) for _, item in refunds)
-            remaining = order.deposited_amount - already_refunded
-            if amount_raw > remaining:
-                return EngineResult(
-                    {"errorCode": "5", "errorMessage": "Refund amount exceeds deposited balance"},
-                    [],
-                )
+        cb_target: tuple[str, str] | None = None
+        cb_delivery_id: str | None = None
+        outbox_name = ""
+        cb_op = ""
+        txn_amount = 0
+        current = order
 
-            refund_n = (refunds[-1][0] + 1) if refunds else 1
+        while True:
+            reloaded, txns = self._project_order_dir_with_txns(odir)
+            if reloaded is None:
+                return EngineResult({"errorCode": "6", "errorMessage": "Order not found"}, [])
+            current = reloaded
+
+            if idem_hash is not None:
+                for _, tf in txns:
+                    if tf.get("op") == op_kind and tf.get("idem_hash") == idem_hash:
+                        replay_resp = {"errorCode": "0", "errorMessage": "Success"}
+                        self._save_idempotency(
+                            idem_key, current.order_id, replay_resp, int(tf["ts_ms"])
+                        )
+                        return EngineResult(response=replay_resp, outbox_intents=[])
+
+            if op_kind == "deposit":
+                if current.status != OrderStatusCode.APPROVED:
+                    return EngineResult(
+                        {"errorCode": "7", "errorMessage": "Order cannot be deposited in current state"},
+                        [],
+                    )
+                txn_amount = current.approved_amount if amount_raw == 0 else int(amount_raw)
+                if txn_amount > current.approved_amount:
+                    return EngineResult(
+                        {"errorCode": "5", "errorMessage": "Deposit amount exceeds approved amount"},
+                        [],
+                    )
+                outbox_name, cb_op = "cb_deposited", "deposited"
+                refund_n = None
+            elif op_kind == "reverse":
+                if (
+                    current.status not in (OrderStatusCode.APPROVED, OrderStatusCode.DEPOSITED)
+                    or current.refunded_amount > 0
+                    or len(txns) > 0
+                ):
+                    return EngineResult(
+                        {"errorCode": "7", "errorMessage": "Order cannot be reversed in current state"},
+                        [],
+                    )
+                available = (
+                    current.deposited_amount
+                    if current.status == OrderStatusCode.DEPOSITED
+                    else current.approved_amount
+                )
+                txn_amount = available if amount_raw is None else int(amount_raw)
+                if txn_amount > available:
+                    return EngineResult(
+                        {"errorCode": "5", "errorMessage": "Reverse amount exceeds available balance"},
+                        [],
+                    )
+                outbox_name, cb_op = "cb_reversed", "reversed"
+                refund_n = None
+            else:
+                if current.status not in (OrderStatusCode.DEPOSITED, OrderStatusCode.REFUNDED):
+                    return EngineResult(
+                        {"errorCode": "7", "errorMessage": "Order must be deposited before refund"},
+                        [],
+                    )
+                remaining = current.deposited_amount - current.refunded_amount
+                txn_amount = int(amount_raw)
+                if txn_amount > remaining:
+                    return EngineResult(
+                        {"errorCode": "5", "errorMessage": "Refund amount exceeds deposited balance"},
+                        [],
+                    )
+                refund_n = sum(1 for _, tf in txns if tf.get("op") == "refund") + 1
+                outbox_name, cb_op = f"cb_refund_{refund_n}", "refunded"
+
+            next_n = (txns[-1][0] + 1) if txns else 1
             now_ms = self._now_ms()
+            cb_target = self._resolve_callback_url_and_fmt(current)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
             created, _ = self.store.put_numbered_fact_at(
                 odir,
-                "refund",
-                refund_n,
-                order.order_id,
-                {"n": refund_n, "amount_minor": amount_raw, "ts_ms": now_ms},
+                "txn",
+                next_n,
+                current.order_id,
+                {
+                    "op": op_kind,
+                    "amount_minor": txn_amount,
+                    "refund_n": refund_n,
+                    "idem_hash": idem_hash,
+                    "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
+                },
                 ts_ms=now_ms,
             )
             if created:
                 break
 
+        if op_kind in ("deposit", "reverse"):
+            self.store.clear_processing(current.order_id)
+
         response = {"errorCode": "0", "errorMessage": "Success"}
-        intent = self._create_outbox(order, f"cb_refund_{refund_n}", "refunded", 1, now_ms)
-        self._save_idempotency(idem_key, response, now_ms)
+        intents: list[tuple[str, str]] = []
+        if cb_target and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                current, outbox_name, cb_op, 1, cb_delivery_id, cb_target[1], now_ms
+            )
+            if intent:
+                intents.append(intent)
+        self._save_idempotency(idem_key, current.order_id, response, now_ms)
         log_event(
             logger,
             logging.INFO,
-            "order.refund",
+            f"order.{op_kind}",
             pid=os.getpid(),
             merchant=cred.username,
-            order_id=order.order_id,
-            amount=amount_raw,
+            order_id=current.order_id,
+            amount=txn_amount,
         )
-        return EngineResult(response=response, outbox_intents=[intent] if intent else [])
+        return EngineResult(response=response, outbox_intents=intents)
 
-    def decline(self, params: dict[str, Any]) -> EngineResult:
+    def deposit(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
+        return self._execute_txn(params, op_kind="deposit", idempotency_key=idempotency_key)
+
+    def reverse(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
+        return self._execute_txn(params, op_kind="reverse", idempotency_key=idempotency_key)
+
+    def refund(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
+        return self._execute_txn(params, op_kind="refund", idempotency_key=idempotency_key)
+
+    def decline(self, params: dict[str, Any], *, idempotency_key: str | None = None) -> EngineResult:
         cred = self.authenticate(params.get("userName"), params.get("password"))
         if not cred:
             return self._auth_error()
+
+        idem_key = (
+            make_idempotency_key(cred.username, "decline", idempotency_key)
+            if idempotency_key
+            else None
+        )
+        idem_hash = self._idem_digest(idempotency_key)
+        if idem_key is not None:
+            cached = self.store.get_index("idempotency", idem_key)
+            if cached is not None:
+                return EngineResult(response=dict(cached["response"]), outbox_intents=[])
 
         order, err = self._find_order_for_merchant(
             cred.username, params.get("orderId"), params.get("orderNumber")
@@ -1255,34 +1554,61 @@ class GatewayEngine:
             return EngineResult(err or {"errorCode": "6", "errorMessage": "Order not found"}, [])
 
         if order.status != OrderStatusCode.CREATED:
+            if idem_hash is not None and idem_key is not None:
+                conf = self.store.get_order_fact(order.order_id, "confirmed")
+                if conf and conf.get("idem_hash") == idem_hash and conf.get("outcome") == "decline":
+                    replay = {"errorCode": "0", "errorMessage": "Success"}
+                    self._save_idempotency(idem_key, order.order_id, replay, int(conf["ts_ms"]))
+                    return EngineResult(response=replay, outbox_intents=[])
             return EngineResult(
                 {"errorCode": "7", "errorMessage": "Only unpaid registered orders can be declined"},
                 [],
             )
 
         now_ms = self._now_ms()
-        created, _ = self.store.put_order_fact(
+        cb_target = self._resolve_callback_url_and_fmt(order)
+        cb_delivery_id = str(uuid.uuid4()) if cb_target else None
+        created, conf = self.store.put_order_fact(
             order.order_id,
             "confirmed",
             {
                 "outcome": "decline",
                 "action_code": -2001,
                 "description": "Order declined by merchant",
+                "idem_hash": idem_hash,
                 "ts_ms": now_ms,
+                "cb_expected": True if cb_target else None,
+                "cb_delivery_id": cb_delivery_id,
+                "cb_fmt": cb_target[1] if cb_target else None,
             },
             ts_ms=now_ms,
         )
         if not created:
+            if (
+                idem_hash is not None
+                and idem_key is not None
+                and conf.get("idem_hash") == idem_hash
+                and conf.get("outcome") == "decline"
+            ):
+                replay = {"errorCode": "0", "errorMessage": "Success"}
+                self._save_idempotency(idem_key, order.order_id, replay, int(conf["ts_ms"]))
+                return EngineResult(response=replay, outbox_intents=[])
             return EngineResult(
                 {"errorCode": "7", "errorMessage": "Only unpaid registered orders can be declined"},
                 [],
             )
+
         self.store.clear_processing(order.order_id)
-        intent = self._create_outbox(order, "cb_declined", "declined", 0, now_ms)
-        return EngineResult(
-            response={"errorCode": "0", "errorMessage": "Success"},
-            outbox_intents=[intent] if intent else [],
-        )
+        response = {"errorCode": "0", "errorMessage": "Success"}
+        intents: list[tuple[str, str]] = []
+        if cb_target and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                order, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+            )
+            if intent:
+                intents.append(intent)
+        self._save_idempotency(idem_key, order.order_id, response, now_ms)
+        return EngineResult(response=response, outbox_intents=intents)
 
     # ------------------------------------------------------------------
     # Card Bindings
@@ -1297,23 +1623,35 @@ class GatewayEngine:
             return EngineResult({"errorCode": "4", "errorMessage": "clientId is required"}, [])
 
         show_inactive = bool(params.get("showInactive", False))
+        show_expired = bool(params.get("showExpired", False))
+        now_dt = self._now_dt()
+
         items = []
         for b in self.list_bindings():
             if b.merchant != cred.username or b.client_id != client_id:
                 continue
             if not show_inactive and not b.active:
                 continue
-            items.append(
-                {
-                    "bindingId": b.binding_id,
-                    "maskedPan": b.masked_pan,
-                    "expiryDate": b.expiry_date,
-                    "clientId": b.client_id,
-                    "bindingStatus": "ACTIVE" if b.active else "INACTIVE",
-                    "paymentSystem": b.payment_system,
-                    "creationDate": b.created_at_ms,
-                }
-            )
+            if not show_expired and is_card_expired(b.expiry_date, now=now_dt):
+                continue
+
+            created_str = datetime.fromtimestamp(
+                b.created_at_ms / 1000.0, tz=timezone.utc
+            ).strftime("%d.%m.%y")
+            entry: dict[str, Any] = {
+                "bindingId": b.binding_id,
+                "maskedPan": b.masked_pan,
+                "expiryDate": b.expiry_date,
+                "clientId": b.client_id,
+                "bindingStatus": "1" if b.active else "0",
+                "merchantLogin": b.merchant,
+                "creationDate": created_str,
+                "paymentWay": "CARD",
+                "paymentSystem": b.payment_system,
+            }
+            if b.initial_order_id:
+                entry["initialOrderId"] = b.initial_order_id
+            items.append(entry)
         return EngineResult({"errorCode": "0", "errorMessage": "Success", "bindings": items}, [])
 
     def bind_card(self, params: dict[str, Any]) -> EngineResult:
@@ -1360,14 +1698,58 @@ class GatewayEngine:
             )
         return EngineResult({"errorCode": "0", "errorMessage": "Success"}, [])
 
-    def payment_order_binding(self, params: dict[str, Any]) -> EngineResult:
+    @staticmethod
+    def _reconstruct_binding_pay_response(
+        order: OrderState, conf: dict[str, Any]
+    ) -> dict[str, Any]:
+        if conf.get("outcome") == "success":
+            return {
+                "errorCode": "0",
+                "error": "Success",
+                "info": "Payment processed",
+                "redirect": order.return_url,
+            }
+        return {
+            "errorCode": "1",
+            "errorMessage": str(conf.get("description") or "Declined"),
+            "redirect": order.fail_url or order.return_url,
+        }
+
+    def payment_order_binding(
+        self, params: dict[str, Any], *, idempotency_key: str | None = None
+    ) -> EngineResult:
         cred = self.authenticate(params.get("userName"), params.get("password"))
         if not cred:
             return self._auth_error()
 
+        idem_key = (
+            make_idempotency_key(cred.username, "paymentOrderBinding", idempotency_key)
+            if idempotency_key
+            else None
+        )
+        idem_hash = self._idem_digest(idempotency_key)
+        if idem_key is not None:
+            cached = self.store.get_index("idempotency", idem_key)
+            if cached is not None:
+                return EngineResult(response=dict(cached["response"]), outbox_intents=[])
+
         order, err = self._find_order_for_merchant(cred.username, params.get("mdOrder"))
         if err or order is None:
             return EngineResult(err or {"errorCode": "6", "errorMessage": "Order not found"}, [])
+
+        binding_id = params.get("bindingId")
+        if not isinstance(binding_id, str) or not binding_id:
+            return EngineResult({"errorCode": "4", "errorMessage": "bindingId is required"}, [])
+        ip_raw = params.get("ip")
+        if not isinstance(ip_raw, str) or not ip_raw.strip():
+            return EngineResult({"errorCode": "4", "errorMessage": "ip is required"}, [])
+
+        if idem_hash is not None and idem_key is not None and order.status != OrderStatusCode.CREATED:
+            conf = self.store.get_order_fact(order.order_id, "confirmed")
+            if conf and conf.get("idem_hash") == idem_hash and conf.get("used_binding"):
+                replay = self._reconstruct_binding_pay_response(order, conf)
+                self._save_idempotency(idem_key, order.order_id, replay, int(conf["ts_ms"]))
+                return EngineResult(response=replay, outbox_intents=[])
 
         expired, order, exp_intents = self._expire_if_needed(order)
         if expired:
@@ -1378,9 +1760,6 @@ class GatewayEngine:
         if order.status != OrderStatusCode.CREATED:
             return EngineResult({"errorCode": "7", "errorMessage": "Order already processed"}, [])
 
-        binding_id = params.get("bindingId")
-        if not isinstance(binding_id, str) or not binding_id:
-            return EngineResult({"errorCode": "4", "errorMessage": "bindingId is required"}, [])
         binding = self._load_binding(binding_id)
         if not binding or binding.merchant != cred.username or not binding.active:
             return EngineResult(
@@ -1403,7 +1782,9 @@ class GatewayEngine:
         )
         now_ms = self._now_ms()
         if not ev.approved:
-            created, _ = self.store.put_order_fact(
+            cb_target = self._resolve_callback_url_and_fmt(order)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
+            created, conf = self.store.put_order_fact(
                 order.order_id,
                 "confirmed",
                 {
@@ -1413,44 +1794,76 @@ class GatewayEngine:
                     "masked_pan": binding.masked_pan,
                     "card_expiration": binding.expiry_date,
                     "payment_system": binding.payment_system,
+                    "idem_hash": idem_hash,
+                    "used_binding": True,
                     "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
                 },
                 ts_ms=now_ms,
             )
             if not created:
+                if (
+                    idem_hash is not None
+                    and idem_key is not None
+                    and conf.get("idem_hash") == idem_hash
+                    and conf.get("used_binding")
+                ):
+                    replay = self._reconstruct_binding_pay_response(order, conf)
+                    self._save_idempotency(idem_key, order.order_id, replay, int(conf["ts_ms"]))
+                    return EngineResult(response=replay, outbox_intents=[])
                 return EngineResult({"errorCode": "7", "errorMessage": "Order already processed"}, [])
-            self.store.clear_processing(order.order_id)
-            intent = self._create_outbox(order, "cb_declined", "declined", 0, now_ms)
-            return EngineResult(
-                {
-                    "errorCode": "1",
-                    "errorMessage": ev.action_description,
-                    "redirect": order.fail_url or order.return_url,
-                },
-                [intent] if intent else [],
-            )
 
-        created, _, intents = self._complete_payment(
+            self.store.clear_processing(order.order_id)
+            response = {
+                "errorCode": "1",
+                "errorMessage": ev.action_description,
+                "redirect": order.fail_url or order.return_url,
+            }
+            intents: list[tuple[str, str]] = []
+            if cb_target and cb_delivery_id:
+                intent = self._write_outbox_from_fact(
+                    order, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+                )
+                if intent:
+                    intents.append(intent)
+            self._save_idempotency(idem_key, order.order_id, response, now_ms)
+            return EngineResult(response=response, outbox_intents=intents)
+
+        created, _, intents, conf = self._complete_payment(
             order,
             masked_pan=binding.masked_pan,
             expiration_yyyymm=binding.expiry_date,
             payment_system=binding.payment_system,
             cardholder_name=None,
             card_profile=None,
+            card_fp="",
             eci=7,
             explicit_binding_id=binding.binding_id,
+            idem_hash=idem_hash,
+            used_binding=True,
         )
         if not created:
+            if (
+                idem_hash is not None
+                and idem_key is not None
+                and conf.get("idem_hash") == idem_hash
+                and conf.get("used_binding")
+            ):
+                replay = self._reconstruct_binding_pay_response(order, conf)
+                self._save_idempotency(idem_key, order.order_id, replay, int(conf["ts_ms"]))
+                return EngineResult(response=replay, outbox_intents=[])
             return EngineResult({"errorCode": "7", "errorMessage": "Order already processed"}, [])
-        return EngineResult(
-            {
-                "errorCode": "0",
-                "error": "Success",
-                "info": "Payment processed",
-                "redirect": order.return_url,
-            },
-            intents,
-        )
+
+        response = {
+            "errorCode": "0",
+            "error": "Success",
+            "info": "Payment processed",
+            "redirect": order.return_url,
+        }
+        self._save_idempotency(idem_key, order.order_id, response, now_ms)
+        return EngineResult(response=response, outbox_intents=intents)
 
     # ------------------------------------------------------------------
     # Headless Control, Outbox Resend, & Inspector Queries
@@ -1473,6 +1886,8 @@ class GatewayEngine:
         )
         now_ms = self._now_ms()
         if not ev.valid_format or not ev.approved:
+            cb_target = self._resolve_callback_url_and_fmt(order)
+            cb_delivery_id = str(uuid.uuid4()) if cb_target else None
             created, _ = self.store.put_order_fact(
                 order.order_id,
                 "confirmed",
@@ -1484,6 +1899,9 @@ class GatewayEngine:
                     "card_expiration": ev.expiration_yyyymm,
                     "payment_system": ev.payment_system,
                     "ts_ms": now_ms,
+                    "cb_expected": True if cb_target else None,
+                    "cb_delivery_id": cb_delivery_id,
+                    "cb_fmt": cb_target[1] if cb_target else None,
                 },
                 ts_ms=now_ms,
             )
@@ -1498,23 +1916,35 @@ class GatewayEngine:
                     [],
                 )
             self.store.clear_processing(order.order_id)
-            intent = self._create_outbox(updated, "cb_declined", "declined", 0, now_ms)
+            intents: list[tuple[str, str]] = []
+            if cb_target and cb_delivery_id:
+                intent = self._write_outbox_from_fact(
+                    updated, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+                )
+                if intent:
+                    intents.append(intent)
             return EngineResult(
                 {
                     "orderId": order.order_id,
                     "orderStatus": int(updated.status),
                     "actionCode": ev.action_code,
                 },
-                [intent] if intent else [],
+                intents,
             )
 
-        created, updated, intents = self._complete_payment(
+        card_fp = (
+            self._card_fingerprint(order.merchant, order.client_id, chosen_pan, ev.expiration_yyyymm)
+            if order.client_id
+            else ""
+        )
+        created, updated, intents, _ = self._complete_payment(
             order,
             masked_pan=ev.masked_pan,
             expiration_yyyymm=ev.expiration_yyyymm,
             payment_system=ev.payment_system,
             cardholder_name=None,
             card_profile=ev.profile_id,
+            card_fp=card_fp,
             eci=5,
         )
         return EngineResult(
@@ -1532,6 +1962,8 @@ class GatewayEngine:
             return EngineResult({"error": "Order cannot be declined in current state"}, [])
 
         now_ms = self._now_ms()
+        cb_target = self._resolve_callback_url_and_fmt(order)
+        cb_delivery_id = str(uuid.uuid4()) if cb_target else None
         created, _ = self.store.put_order_fact(
             order.order_id,
             "confirmed",
@@ -1540,6 +1972,9 @@ class GatewayEngine:
                 "action_code": action_code,
                 "description": reason,
                 "ts_ms": now_ms,
+                "cb_expected": True if cb_target else None,
+                "cb_delivery_id": cb_delivery_id,
+                "cb_fmt": cb_target[1] if cb_target else None,
             },
             ts_ms=now_ms,
         )
@@ -1554,14 +1989,20 @@ class GatewayEngine:
                 [],
             )
         self.store.clear_processing(order.order_id)
-        intent = self._create_outbox(updated, "cb_declined", "declined", 0, now_ms)
+        intents: list[tuple[str, str]] = []
+        if cb_target and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                updated, "cb_declined", "declined", 0, cb_delivery_id, cb_target[1], now_ms
+            )
+            if intent:
+                intents.append(intent)
         return EngineResult(
             {
                 "orderId": order.order_id,
                 "orderStatus": int(updated.status),
                 "actionCode": action_code,
             },
-            [intent] if intent else [],
+            intents,
         )
 
     def force_expire(self, order_id: str) -> EngineResult:
@@ -1571,6 +2012,8 @@ class GatewayEngine:
         if order.status not in (OrderStatusCode.CREATED, OrderStatusCode.ACS_PENDING):
             return EngineResult({"error": "Order cannot be expired in current state"}, [])
         now_ms = self._now_ms()
+        cb_target = self._resolve_callback_url_and_fmt(order)
+        cb_delivery_id = str(uuid.uuid4()) if cb_target else None
         created, _ = self.store.put_order_fact(
             order.order_id,
             "confirmed",
@@ -1579,6 +2022,9 @@ class GatewayEngine:
                 "action_code": -2007,
                 "description": "Order payment session expired",
                 "ts_ms": now_ms,
+                "cb_expected": True if cb_target else None,
+                "cb_delivery_id": cb_delivery_id,
+                "cb_fmt": cb_target[1] if cb_target else None,
             },
             ts_ms=now_ms,
         )
@@ -1586,10 +2032,16 @@ class GatewayEngine:
         if not created:
             return EngineResult({"orderId": order.order_id, "orderStatus": int(updated.status)}, [])
         self.store.clear_processing(order.order_id)
-        intent = self._create_outbox(updated, "cb_expired", "declinedByTimeout", 0, now_ms)
+        intents: list[tuple[str, str]] = []
+        if cb_target and cb_delivery_id:
+            intent = self._write_outbox_from_fact(
+                updated, "cb_expired", "declinedByTimeout", 0, cb_delivery_id, cb_target[1], now_ms
+            )
+            if intent:
+                intents.append(intent)
         return EngineResult(
             {"orderId": order.order_id, "orderStatus": int(updated.status)},
-            [intent] if intent else [],
+            intents,
         )
 
     def create_resend_intent(self, delivery_id: str) -> tuple[str, str] | None:
@@ -1613,21 +2065,23 @@ class GatewayEngine:
             now_ms = self._now_ms()
             resend_name = f"cb_resend_{n}"
             new_delivery_id = str(uuid.uuid4())
+            intent_fields: dict[str, Any] = {
+                "delivery_id": new_delivery_id,
+                "order_number": orig_outbox["order_number"],
+                "merchant": orig_outbox["merchant"],
+                "operation": orig_outbox["operation"],
+                "status": int(orig_outbox["status"]),
+                "url": orig_outbox.get("url"),
+                "url_source": orig_outbox.get("url_source"),
+                "fmt": orig_outbox["fmt"],
+                "mode": "at_least_once",
+                "max_tries": self.settings.callback_retries,
+                "retry_delay_ms": int(self.settings.callback_retry_delay * 1000),
+            }
             created, actual = self.store.create_outbox_intent(
                 order_id,
                 resend_name,
-                {
-                    "delivery_id": new_delivery_id,
-                    "order_number": orig_outbox["order_number"],
-                    "merchant": orig_outbox["merchant"],
-                    "operation": orig_outbox["operation"],
-                    "status": int(orig_outbox["status"]),
-                    "url": orig_outbox["url"],
-                    "fmt": orig_outbox["fmt"],
-                    "mode": "at_least_once",
-                    "max_tries": self.settings.callback_retries,
-                    "retry_delay_ms": int(self.settings.callback_retry_delay * 1000),
-                },
+                intent_fields,
                 due_at_ms=now_ms,
                 ts_ms=now_ms,
             )

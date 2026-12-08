@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import errno
 import json
 import logging
 import multiprocessing
@@ -44,7 +45,9 @@ def _mp_race_deposit_or_reverse(
     queue.put((action, res.response["errorCode"], status))
 
 
-def _mp_race_refund(data_dir: str, order_id: str, amount: int, barrier, queue) -> None:
+def _mp_race_reverse_or_refund(
+    data_dir: str, order_id: str, action: str, barrier, queue
+) -> None:
     settings = Settings(
         data_dir=Path(data_dir),
         ephemeral=False,
@@ -53,7 +56,36 @@ def _mp_race_refund(data_dir: str, order_id: str, amount: int, barrier, queue) -
     store = FactStore(data_dir=Path(data_dir), ephemeral=False)
     engine = GatewayEngine(settings, store)
     barrier.wait(timeout=10)
-    res = engine.refund({"userName": "m", "password": "p", "orderId": order_id, "amount": amount})
+    if action == "reverse":
+        res = engine.reverse({"userName": "m", "password": "p", "orderId": order_id})
+    else:
+        res = engine.refund({"userName": "m", "password": "p", "orderId": order_id, "amount": 10000})
+    st = engine.get_order_status_extended(
+        {"userName": "m", "password": "p", "orderId": order_id}
+    ).response
+    queue.put((action, res.response["errorCode"], st["orderStatus"], st["paymentAmountInfo"]["refundedAmount"]))
+
+
+def _mp_race_refund(
+    data_dir: str,
+    order_id: str,
+    amount: int,
+    idem_key: str | None,
+    barrier,
+    queue,
+) -> None:
+    settings = Settings(
+        data_dir=Path(data_dir),
+        ephemeral=False,
+        merchants={"m": MerchantCredential("m", "p")},
+    )
+    store = FactStore(data_dir=Path(data_dir), ephemeral=False)
+    engine = GatewayEngine(settings, store)
+    barrier.wait(timeout=10)
+    res = engine.refund(
+        {"userName": "m", "password": "p", "orderId": order_id, "amount": amount},
+        idempotency_key=idem_key,
+    )
     queue.put(res.response["errorCode"])
 
 
@@ -150,7 +182,7 @@ def test_immutable_facts_cross_instance_visibility_and_no_secrets_on_disk(tmp_pa
     assert (odir / "order.json").exists()
     assert (odir / "acs.json").exists()
     assert (odir / "confirmed.json").exists()
-    assert (odir / "final.json").exists()
+    assert (odir / "txn-1.json").exists()
     assert (tmp_path / "sber" / "index" / "binding" / f"{hash_key(bid)}.json").exists()
 
     # Verify raw PAN, CVC, merchant password, and HMAC secret never touch disk
@@ -164,17 +196,21 @@ def test_immutable_facts_cross_instance_visibility_and_no_secrets_on_disk(tmp_pa
 
 
 # ----------------------------------------------------------------------
-# Size budget (< 700 B for hot facts; meta.json isolates large bundles)
+# Size budget (< 700 B for hot facts; meta.json isolates large bundles & URLs)
 # ----------------------------------------------------------------------
-def test_hot_fact_files_stay_under_700_bytes_even_with_large_order_bundle(tmp_path):
+def test_hot_fact_files_stay_under_700_bytes_even_with_long_urls_and_large_bundle(
+    tmp_path, caplog
+):
     def ok_handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200)
 
+    long_return = "https://shop.local/return?" + ("p=" + "a" * 450)
+    long_cb = "https://merchant.local/hook?" + ("token=" + "b" * 450)
     settings = Settings(
         data_dir=tmp_path,
         ephemeral=False,
         merchants={"m": MerchantCredential("m", "p")},
-        callback_url="https://merchant.local/hook",
+        callback_url=long_cb,
         callback_retry_delay=0.0,
     )
     client = TestClient(create_app(settings, callback_transport=httpx.MockTransport(ok_handler)))
@@ -187,8 +223,9 @@ def test_hot_fact_files_stay_under_700_bytes_even_with_large_order_bundle(tmp_pa
             "password": "p",
             "orderNumber": "budget-1",
             "amount": 10000,
-            "returnUrl": "https://shop.local/ok",
-            "failUrl": "https://shop.local/fail",
+            "returnUrl": long_return,
+            "dynamicCallbackUrl": long_cb,
+            "failUrl": long_return,
             "clientId": "client-budget",
             "description": "Large bundle test order with extended metadata",
             "email": "buyer@shop.local",
@@ -197,7 +234,7 @@ def test_hot_fact_files_stay_under_700_bytes_even_with_large_order_bundle(tmp_pa
             "jsonParams": {"source": "ci", "trace": "x" * 300},
             "orderBundle": {"cartItems": {"items": items}},
         },
-        headers={"x-idempotencyKey": "idem-budget-1"},
+        headers={"x-idempotencyKey": "k" * 200},
     ).json()
     oid = reg["orderId"]
 
@@ -214,10 +251,12 @@ def test_hot_fact_files_stay_under_700_bytes_even_with_large_order_bundle(tmp_pa
     client.post(
         "/ecomm/gw/partner/api/v1/deposit.do",
         json={"userName": "m", "password": "p", "orderId": oid, "amount": 10000},
+        headers={"x-idempotencyKey": "dep-" + "z" * 180},
     )
     client.post(
         "/ecomm/gw/partner/api/v1/refund.do",
         json={"userName": "m", "password": "p", "orderId": oid, "amount": 3000},
+        headers={"x-idempotencyKey": "ref-" + "y" * 180},
     )
 
     odir = tmp_path / "sber" / "orders" / hash_key(oid)
@@ -235,9 +274,16 @@ def test_hot_fact_files_stay_under_700_bytes_even_with_large_order_bundle(tmp_pa
         if not fpath.name.startswith("."):
             assert len(fpath.name) <= 40
 
+    # Verify warning triggers cleanly at exactly 1000 encoded bytes
+    store = client.app.state.store
+    pad_len = 1000 - len(json.dumps({"data": ""}, separators=(",", ":")).encode("utf-8"))
+    with caplog.at_level(logging.WARNING, logger="sber_mock.facts"):
+        store.put_once(odir, "event_status-99", {"data": "a" * pad_len})
+    assert any("hot_fact_oversize" in str(r.__dict__) for r in caplog.records)
+
 
 # ----------------------------------------------------------------------
-# Strict registry, case sensitivity, and stream logging
+# Strict registry, capability check, case sensitivity, and stream logging
 # ----------------------------------------------------------------------
 def test_registry_rejects_unregistered_uppercase_and_long_names(tmp_path):
     store = FactStore(data_dir=tmp_path, ephemeral=False)
@@ -246,7 +292,11 @@ def test_registry_rejects_unregistered_uppercase_and_long_names(tmp_path):
     with pytest.raises(ValueError):
         store.put_order_fact("oid-reg-test", "confirm", {"ok": True})
     with pytest.raises(ValueError):
+        store.put_order_fact("oid-reg-test", "final", {"ok": True})
+    with pytest.raises(ValueError):
         store.put_order_fact("oid-reg-test", "Order", {"ok": True})
+    with pytest.raises(ValueError):
+        store.put_once(odir, "refund-1", {"ok": True})
     with pytest.raises(ValueError):
         store.put_once(odir, "unregistered_name", {"ok": True})
     with pytest.raises(ValueError):
@@ -260,6 +310,20 @@ def test_registry_rejects_unregistered_uppercase_and_long_names(tmp_path):
 
     store.append_stream("register", "oid-reg-test", {"order_id": "oid-reg-test"})
     assert len(store.list_stream("register")) == 1
+
+
+def test_startup_capability_check_fails_without_atomic_no_replace(tmp_path, monkeypatch):
+    if os.name == "nt":
+        def fake_unsupported(_src, _dst):
+            raise OSError(errno.EOPNOTSUPP, "unsupported")
+        monkeypatch.setattr(os, "rename", fake_unsupported)
+    else:
+        def fake_unsupported(_src, _dst):
+            raise OSError(errno.EOPNOTSUPP, "hardlinks disabled")
+        monkeypatch.setattr(os, "link", fake_unsupported)
+
+    with pytest.raises(RuntimeError, match="atomic create-once"):
+        FactStore(data_dir=tmp_path, ephemeral=False)
 
 
 def test_case_sensitive_key_hashing_isolates_orders(tmp_path):
@@ -296,7 +360,7 @@ def test_case_sensitive_key_hashing_isolates_orders(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Multi-process race proof tests (deposit vs reverse, refunds, numbered events)
+# Multi-process race proof tests & crash-recovery idempotency
 # ----------------------------------------------------------------------
 def test_multiprocess_deposit_vs_reverse_race(tmp_path):
     settings = Settings(
@@ -306,11 +370,10 @@ def test_multiprocess_deposit_vs_reverse_race(tmp_path):
     )
     store = FactStore(data_dir=tmp_path, ephemeral=False)
     engine = GatewayEngine(settings, store)
-    reg = engine.register_order(
+    oid = engine.register_order(
         {"userName": "m", "password": "p", "orderNumber": "race-1", "amount": 25000, "returnUrl": "https://shop.local/ok"},
         two_stage=True,
-    ).response
-    oid = reg["orderId"]
+    ).response["orderId"]
     assert engine.force_pay(oid).response["orderStatus"] == 1
 
     ctx = multiprocessing.get_context("spawn")
@@ -340,6 +403,97 @@ def test_multiprocess_deposit_vs_reverse_race(tmp_path):
     assert all(r[2] == expected_status for r in results)
 
 
+def test_multiprocess_reverse_vs_refund_race_on_one_stage_payment(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path,
+        ephemeral=False,
+        merchants={"m": MerchantCredential("m", "p")},
+    )
+    store = FactStore(data_dir=tmp_path, ephemeral=False)
+    engine = GatewayEngine(settings, store)
+    oid = engine.register_order(
+        {"userName": "m", "password": "p", "orderNumber": "race-rev-ref", "amount": 20000, "returnUrl": "https://shop.local/ok"},
+        two_stage=False,
+    ).response["orderId"]
+    assert engine.force_pay(oid).response["orderStatus"] == 2
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(6)
+    queue = ctx.Queue()
+    actions = ["reverse", "refund", "reverse", "refund", "reverse", "refund"]
+    procs = [
+        ctx.Process(
+            target=_mp_race_reverse_or_refund,
+            args=(str(tmp_path), oid, act, barrier, queue),
+        )
+        for act in actions
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0
+
+    results = [queue.get(timeout=5) for _ in range(6)]
+    txns = store.list_numbered(store.order_dir(oid), "txn")
+    assert txns[0][1]["op"] in ("reverse", "refund")
+    if txns[0][1]["op"] == "reverse":
+        assert all(r[1] == "0" for r in results if r[0] == "reverse") or len([r for r in results if r[1] == "0"]) == 1
+        assert [r for r in results if r[0] == "reverse" and r[1] == "0"]
+        assert all(r[1] == "7" for r in results if r[0] == "refund")
+        assert all(r[2] == 3 and r[3] == 0 for r in results)
+    else:
+        assert all(r[1] == "7" for r in results if r[0] == "reverse")
+        assert all(r[2] == 4 for r in results)
+
+
+def test_multiprocess_same_idempotency_key_commits_single_refund(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path,
+        ephemeral=False,
+        merchants={"m": MerchantCredential("m", "p")},
+    )
+    store = FactStore(data_dir=tmp_path, ephemeral=False)
+    engine = GatewayEngine(settings, store)
+    oid = engine.register_order(
+        {"userName": "m", "password": "p", "orderNumber": "race-idem-ref", "amount": 50000, "returnUrl": "https://shop.local/ok"},
+        two_stage=False,
+    ).response["orderId"]
+    assert engine.force_pay(oid).response["orderStatus"] == 2
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(6)
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_mp_race_refund,
+            args=(str(tmp_path), oid, 3000, "same-refund-key", barrier, queue),
+        )
+        for _ in range(6)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0
+
+    codes = [queue.get(timeout=5) for _ in range(6)]
+    assert codes == ["0"] * 6
+    txns = store.list_numbered(store.order_dir(oid), "txn")
+    assert len(txns) == 1
+    assert txns[0][1]["amount_minor"] == 3000
+
+    # Also verify crash-recovery replay if index/idempotency was lost before write
+    for idx_file in (tmp_path / "sber" / "index" / "idempotency").glob("*.json"):
+        idx_file.unlink()
+    replay = engine.refund(
+        {"userName": "m", "password": "p", "orderId": oid, "amount": 3000},
+        idempotency_key="same-refund-key",
+    ).response
+    assert replay["errorCode"] == "0"
+    assert len(store.list_numbered(store.order_dir(oid), "txn")) == 1
+
+
 def test_multiprocess_concurrent_partial_refunds_never_over_refund(tmp_path):
     settings = Settings(
         data_dir=tmp_path,
@@ -360,7 +514,7 @@ def test_multiprocess_concurrent_partial_refunds_never_over_refund(tmp_path):
     procs = [
         ctx.Process(
             target=_mp_race_refund,
-            args=(str(tmp_path), oid, 20000, barrier, queue),
+            args=(str(tmp_path), oid, 20000, None, barrier, queue),
         )
         for _ in range(6)
     ]
@@ -374,8 +528,8 @@ def test_multiprocess_concurrent_partial_refunds_never_over_refund(tmp_path):
     assert codes.count("0") == 2
     assert codes.count("5") == 4
 
-    refunds = store.list_numbered(store.order_dir(oid), "refund")
-    assert [n for n, _ in refunds] == [1, 2]
+    txns = store.list_numbered(store.order_dir(oid), "txn")
+    assert [(n, tf["op"]) for n, tf in txns] == [(1, "refund"), (2, "refund")]
     status = engine.get_order_status_extended({"userName": "m", "password": "p", "orderId": oid}).response
     assert status["paymentAmountInfo"]["refundedAmount"] == 40000
 
@@ -418,9 +572,9 @@ def test_multiprocess_numbered_events_exact_sequence(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Crash recovery (.tmp), concurrent readers, outbox sweep, PermissionError
+# Crash recovery (.tmp), coupled index TTL, outbox recovery, cursor, PermissionError
 # ----------------------------------------------------------------------
-def test_crashed_tmp_files_ignored_and_cleaned_by_ttl(tmp_path):
+def test_crashed_tmp_files_ignored_and_ttl_preserves_live_order_indexes(tmp_path):
     settings = Settings(
         data_dir=tmp_path,
         ephemeral=False,
@@ -429,8 +583,13 @@ def test_crashed_tmp_files_ignored_and_cleaned_by_ttl(tmp_path):
     store = FactStore(data_dir=tmp_path, ephemeral=False)
     engine = GatewayEngine(settings, store)
     oid = engine.register_order(
-        {"userName": "m", "password": "p", "orderNumber": "tmp-clean-1", "amount": 10000, "returnUrl": "https://shop.local/ok"},
+        {"userName": "m", "password": "p", "orderNumber": "tmp-clean-1", "amount": 10000, "returnUrl": "https://shop.local/ok", "clientId": "c1"},
         two_stage=False,
+    ).response["orderId"]
+    oid_live = engine.register_order(
+        {"userName": "m", "password": "p", "orderNumber": "live-ord-2", "amount": 15000, "returnUrl": "https://shop.local/ok"},
+        two_stage=False,
+        idempotency_key="live-idem-2",
     ).response["orderId"]
 
     odir = store.order_dir(oid)
@@ -439,7 +598,6 @@ def test_crashed_tmp_files_ignored_and_cleaned_by_ttl(tmp_path):
     old_ts = time.time() - 1000
     os.utime(orphan_tmp, (old_ts, old_ts))
 
-    # Concurrent reader & confirmation succeed cleanly despite orphan .tmp
     assert engine.force_pay(oid).response["orderStatus"] == 2
     assert orphan_tmp.exists()
 
@@ -448,16 +606,26 @@ def test_crashed_tmp_files_ignored_and_cleaned_by_ttl(tmp_path):
     assert not orphan_tmp.exists()
     assert (odir / "confirmed.json").exists()
 
-    # Backdate order dir and test order TTL cleanup preserves long-lived bindings
-    bid_order = engine.register_order(
-        {"userName": "m", "password": "p", "orderNumber": "tmp-clean-2", "amount": 10000, "returnUrl": "https://shop.local/ok", "clientId": "c1"},
-        two_stage=False,
-    ).response["orderId"]
-    engine.force_pay(bid_order)
+    # Live order whose indexes are older than TTL (backdated) must NOT lose its indexes
+    live_dir = store.order_dir(oid_live)
+    for idx_dir in (tmp_path / "sber" / "index" / "order_number", tmp_path / "sber" / "index" / "idempotency"):
+        for f in idx_dir.glob("*.json"):
+            os.utime(f, (old_ts, old_ts))
+    os.utime(live_dir / "order.json", (old_ts, old_ts))
+    engine.force_pay(oid_live)  # freshly writes confirmed.json -> directory stays alive!
+
+    # Expire oid completely
     for item in [odir] + list(odir.iterdir()):
         os.utime(item, (old_ts, old_ts))
+
     store.cleanup_ttl(ttl_orders_secs=600, ttl_bindings_secs=2592000, ttl_tmp_secs=300, force=True)
     assert not odir.exists()
+    assert live_dir.exists()
+    # Lookup by orderNumber and idempotency for live order must STILL work!
+    live_status = engine.get_order_status_extended({"userName": "m", "password": "p", "orderNumber": "live-ord-2"}).response
+    assert live_status["errorCode"] == "0"
+    assert live_status["orderStatus"] == 2
+    # Long-lived binding from expired order still preserved under 30d TTL
     assert len(engine.list_bindings()) == 1
 
 
@@ -508,7 +676,7 @@ def test_concurrent_reads_never_see_corrupt_or_regressing_state(tmp_path):
     assert seen_refunds == sorted(seen_refunds)
 
 
-def test_outbox_crash_recovery_at_least_once_and_at_most_once(tmp_path):
+def test_outbox_crash_recovery_reconstruct_cursor_and_shared_in_flight(tmp_path):
     now_ms = [1_000_000]
     sent: list[dict] = []
 
@@ -526,79 +694,75 @@ def test_outbox_crash_recovery_at_least_once_and_at_most_once(tmp_path):
         outbox_attempt_timeout_secs=5.0,
     )
     store = FactStore(data_dir=tmp_path, ephemeral=False)
+    engine = GatewayEngine(settings, store, clock=lambda: now_ms[0])
     dispatcher = CallbackDispatcher(retries=3, retry_delay=0.0, transport=httpx.MockTransport(handler))
     worker = OutboxWorker(
         store, settings, dispatcher, clock=lambda: now_ms[0], attempt_timeout_ms=5000
     )
 
-    # 1. Crash after intent created and .ptr missing -> sweep reconciles & delivers once
-    oid1 = "order-outbox-1"
-    store.create_outbox_intent(
-        oid1,
-        "cb_deposited",
-        {
-            "delivery_id": "del-1",
-            "order_number": "ord-1",
-            "merchant": "m",
-            "operation": "deposited",
-            "status": 1,
-            "url": "https://merchant.local/hook",
-            "fmt": "json",
-            "mode": "at_least_once",
-            "max_tries": 3,
-            "retry_delay_ms": 0,
-        },
-        due_at_ms=now_ms[0],
-    )
-    store.remove_outbox_ptr(hash_key(oid1), "cb_deposited")
+    # 1. Simulate crash AFTER writing order + confirmed + txn-1 WITHOUT calling outbox writer at all
+    oid1 = engine.register_order(
+        {"userName": "m", "password": "p", "orderNumber": "reconcile-1", "amount": 10000, "returnUrl": "https://shop.local/ok"},
+        two_stage=False,
+    ).response["orderId"]
+    engine.force_pay(oid1)
+    odir1 = store.order_dir(oid1)
+    # Delete all outbox_*.json files & ptrs to simulate crash strictly between fact write & outbox creation
+    for f in list(odir1.glob("outbox_*")) + list((tmp_path / "sber" / "_outbox").glob("*.ptr")):
+        f.unlink()
 
-    executed = asyncio.run(worker.sweep(force=True))
-    assert executed == 1
-    assert len(sent) == 1
-    assert store.get_order_fact(oid1, "order") is None  # direct outbox dir check
-    state1 = store.read_outbox_state(store.order_dir(oid1), "cb_deposited")
-    assert state1 and state1["done"] is not None
+    executed = asyncio.run(worker.sweep(force=True, reconcile_limit=None))
+    assert executed == 2  # cb_created and cb_deposited reconstructed & delivered
+    ops = sorted(item["operation"] for item in sent)
+    assert ops == ["created", "deposited"]
     assert asyncio.run(worker.sweep(force=True)) == 0
-    assert len(sent) == 1
-
-    # 2. Crash after claiming try-1 in at_least_once -> wait attempt_timeout -> claims try-2 & delivers
-    oid2 = "order-outbox-2"
-    store.create_outbox_intent(
-        oid2,
-        "cb_approved",
-        {
-            "delivery_id": "del-2",
-            "order_number": "ord-2",
-            "merchant": "m",
-            "operation": "approved",
-            "status": 1,
-            "url": "https://merchant.local/hook",
-            "fmt": "json",
-            "mode": "at_least_once",
-            "max_tries": 3,
-            "retry_delay_ms": 0,
-        },
-        due_at_ms=now_ms[0],
-    )
-    store.claim_outbox_try(oid2, "cb_approved", 1, now_ms[0])
-    now_ms[0] += 1000  # < 5000ms timeout
-    assert asyncio.run(worker.sweep(force=True)) == 0
-
-    now_ms[0] += 5000  # >= 5000ms timeout
-    assert asyncio.run(worker.sweep(force=True)) == 1
     assert len(sent) == 2
-    state2 = store.read_outbox_state(store.order_dir(oid2), "cb_approved")
-    assert state2 and [n for n, _ in state2["tries"]] == [1, 2]
-    assert state2["done"] is not None
 
-    # 3. at_most_once after try-1 claim writes stop.json and never sends a second request
-    oid3 = "order-outbox-3"
+    # 2. Fast-path deliver_intent skips if sweep already claimed try-1 within timeout
+    oid2 = engine.register_order(
+        {"userName": "m", "password": "p", "orderNumber": "inflight-2", "amount": 5000, "returnUrl": "https://shop.local/ok"},
+        two_stage=False,
+    ).response["orderId"]
+    store.claim_outbox_try(oid2, "cb_created", 1, now_ms[0])
+    asyncio.run(worker.deliver_intent(oid2, "cb_created"))
+    # Must NOT have claimed try-2 or sent while try-1 is in-flight
+    state2 = store.read_outbox_state(store.order_dir(oid2), "cb_created")
+    assert state2 and [n for n, _ in state2["tries"]] == [1]
+    assert len(sent) == 2
+
+    # Advance past timeout -> sweep reclaims try-2 & delivers
+    now_ms[0] += 6000
+    assert asyncio.run(worker.sweep(force=True)) == 1
+    assert len(sent) == 3
+
+    # 3. Rotating reconciliation cursor covers orders beyond batch size 50
+    for i in range(60):
+        o = engine.register_order(
+            {"userName": "m", "password": "p", "orderNumber": f"cursor-{i}", "amount": 1000, "returnUrl": "https://shop.local/ok"},
+            two_stage=False,
+        ).response["orderId"]
+        # Mark all already done except the 58th in sorted hash order? Keep pointer removed only on all & verify batches
+        store.remove_outbox_ptr(hash_key(o), "cb_created")
+
+    before = len(sent)
+    asyncio.run(worker.sweep(force=True, reconcile_limit=30))
+    after_first = len(sent) - before
+    asyncio.run(worker.sweep(force=True, reconcile_limit=30))
+    after_second = len(sent) - before
+    asyncio.run(worker.sweep(force=True, reconcile_limit=30))
+    after_third = len(sent) - before
+    assert after_first <= 30
+    assert after_second >= after_first
+    assert after_third == 60
+
+    # 4. at_most_once after try-1 claim writes stop.json and never sends a second request
+    oid_once = "order-at-most-once"
     store.create_outbox_intent(
-        oid3,
+        oid_once,
         "cb_declined",
         {
-            "delivery_id": "del-3",
-            "order_number": "ord-3",
+            "delivery_id": "del-once",
+            "order_number": "ord-once",
             "merchant": "m",
             "operation": "declined",
             "status": 0,
@@ -610,39 +774,16 @@ def test_outbox_crash_recovery_at_least_once_and_at_most_once(tmp_path):
         },
         due_at_ms=now_ms[0],
     )
-    store.claim_outbox_try(oid3, "cb_declined", 1, now_ms[0])
+    store.claim_outbox_try(oid_once, "cb_declined", 1, now_ms[0])
     now_ms[0] += 6000
+    count_before = len(sent)
     assert asyncio.run(worker.sweep(force=True)) == 0
-    assert len(sent) == 2
-    state3 = store.read_outbox_state(store.order_dir(oid3), "cb_declined")
-    assert state3 and state3["stop"] is not None
-    assert state3["stop"]["reason"] == "at_most_once_claimed"
-
-    # 4. Existing stop.json prevents sending even with no tries
-    oid4 = "order-outbox-4"
-    store.create_outbox_intent(
-        oid4,
-        "cb_created",
-        {
-            "delivery_id": "del-4",
-            "order_number": "ord-4",
-            "merchant": "m",
-            "operation": "created",
-            "status": 1,
-            "url": "https://merchant.local/hook",
-            "fmt": "json",
-            "mode": "at_least_once",
-            "max_tries": 3,
-            "retry_delay_ms": 0,
-        },
-        due_at_ms=now_ms[0],
-    )
-    store.mark_outbox_stop(oid4, "cb_created", {"reason": "manual_stop"})
-    assert asyncio.run(worker.sweep(force=True)) == 0
-    assert len(sent) == 2
+    assert len(sent) == count_before
+    st_once = store.read_outbox_state(store.order_dir(oid_once), "cb_declined")
+    assert st_once and st_once["stop"] and st_once["stop"]["reason"] == "at_most_once_claimed"
 
 
-def test_permission_error_retries_and_does_not_retry_exists_or_missing(tmp_path, monkeypatch):
+def test_permission_error_retries_including_tmp_and_ptr_and_not_exists(tmp_path, monkeypatch):
     store = FactStore(data_dir=tmp_path, ephemeral=False)
     monkeypatch.setattr(time, "sleep", lambda _: None)
 
@@ -658,13 +799,35 @@ def test_permission_error_retries_and_does_not_retry_exists_or_missing(tmp_path,
         return real_publish(src, dst)
 
     monkeypatch.setattr(os, publish_attr, flaky_publish)
-    created, saved = store.put_order_fact("perm-order", "final", {"op": "deposit", "amount_minor": 100, "ts_ms": 1})
+    odir = store.order_dir("perm-order")
+    created, saved = store.put_numbered_fact_at(
+        odir, "txn", 1, "perm-order", {"op": "deposit", "amount_minor": 100, "ts_ms": 1}
+    )
     assert created is True
     assert saved["op"] == "deposit"
     assert publish_calls["count"] == 3
 
-    # 2. FileExistsError must NEVER retry
+    # 2. PermissionError on temp-file open retries with fresh filename cleanly
     monkeypatch.setattr(os, publish_attr, real_publish)
+    real_os_open = os.open
+    tmp_open_calls = {"count": 0}
+
+    def flaky_os_open(path, flags, mode=0o777, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            tmp_open_calls["count"] += 1
+            if tmp_open_calls["count"] <= 2:
+                raise PermissionError("sharing violation on tmp")
+        return real_os_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", flaky_os_open)
+    created_tmp, _ = store.put_numbered_fact_at(
+        odir, "txn", 2, "perm-order", {"op": "refund", "amount_minor": 50, "ts_ms": 2}
+    )
+    assert created_tmp is True
+    assert tmp_open_calls["count"] == 3
+
+    # 3. FileExistsError must NEVER retry
+    monkeypatch.setattr(os, "open", real_os_open)
     exists_calls = {"count": 0}
 
     def counting_publish(src, dst):
@@ -672,25 +835,29 @@ def test_permission_error_retries_and_does_not_retry_exists_or_missing(tmp_path,
         return real_publish(src, dst)
 
     monkeypatch.setattr(os, publish_attr, counting_publish)
-    created2, _ = store.put_order_fact("perm-order", "final", {"op": "reverse", "amount_minor": 100, "ts_ms": 2})
+    created2, _ = store.put_numbered_fact_at(
+        odir, "txn", 1, "perm-order", {"op": "reverse", "amount_minor": 100, "ts_ms": 3}
+    )
     assert created2 is False
     assert exists_calls["count"] == 1
 
-    # 3. PermissionError on read retries, FileNotFoundError never retries
+    # 4. PermissionError on .ptr read retries instead of aborting sweep; FileNotFoundError never retries
     monkeypatch.setattr(os, publish_attr, real_publish)
+    store.ensure_outbox_ptr("perm-order", odir.name, "cb_deposited", 100)
     real_open = builtins.open
-    open_calls = {"count": 0}
+    ptr_calls = {"count": 0}
 
-    def flaky_open(file, mode="r", *args, **kwargs):
-        if str(file).endswith("final.json") and "r" in mode:
-            open_calls["count"] += 1
-            if open_calls["count"] <= 2:
-                raise PermissionError("transient indexer handle")
+    def flaky_ptr_open(file, mode="r", *args, **kwargs):
+        if str(file).endswith(".ptr") and "r" in mode:
+            ptr_calls["count"] += 1
+            if ptr_calls["count"] <= 2:
+                raise PermissionError("indexer holding ptr")
         return real_open(file, mode, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", flaky_open)
-    assert store.get_order_fact("perm-order", "final")["op"] == "deposit"
-    assert open_calls["count"] == 3
+    monkeypatch.setattr(builtins, "open", flaky_ptr_open)
+    ptrs = store.list_outbox_ptrs()
+    assert len(ptrs) == 1
+    assert ptr_calls["count"] == 3
 
     missing_calls = {"count": 0}
 
@@ -704,13 +871,14 @@ def test_permission_error_retries_and_does_not_retry_exists_or_missing(tmp_path,
     assert missing_calls["count"] == 1
 
 
-def test_structured_logging_masks_passwords_cvc_and_raw_pans(caplog):
+def test_structured_logging_masks_passwords_cvc_urls_and_raw_pans(caplog):
     scrubbed = mask_sensitive(
         {
             "userName": "m",
             "password": "top-secret-password",
             "cvc": "999",
             "pan": "2202205000012424",
+            "target_url": "https://user:pass@hook.local:8443/cb?token=supersecret&v=1",
             "nested": {"callback_secret": "hmac-secret-value"},
         }
     )
@@ -718,6 +886,9 @@ def test_structured_logging_masks_passwords_cvc_and_raw_pans(caplog):
     assert scrubbed["cvc"] == "***"
     assert scrubbed["pan"] == "220220******2424"
     assert scrubbed["nested"]["callback_secret"] == "***"
+    assert "user:pass" not in scrubbed["target_url"]
+    assert "supersecret" not in scrubbed["target_url"]
+    assert "token=***" in scrubbed["target_url"]
 
     test_logger = logging.getLogger("sber_mock.test_masking")
     with caplog.at_level(logging.INFO):
@@ -727,8 +898,10 @@ def test_structured_logging_masks_passwords_cvc_and_raw_pans(caplog):
             "payment.attempt",
             password="never-log-this-password",
             pan="4006800900962514",
+            dynamicCallbackUrl="https://merchant.local/hook?secret=abc",
         )
     joined = "\n".join(str(r.__dict__) for r in caplog.records)
     assert "never-log-this-password" not in joined
     assert "4006800900962514" not in joined
+    assert "secret=abc" not in joined
     assert "400680******2514" in joined

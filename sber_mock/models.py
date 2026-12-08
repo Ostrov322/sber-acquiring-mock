@@ -36,6 +36,9 @@ class OperationRecord:
     created_at_ms: int
     action_code: int = 0
     note: str = ""
+    op_type: str | None = None
+    approval_code: str | None = None
+    reference_number: str | None = None
 
 
 @dataclass
@@ -91,6 +94,7 @@ class BindingState:
     expiry_date: str
     payment_system: str
     card_profile: str = "generic"
+    card_fingerprint: str = ""
     active: bool = True
     created_at_ms: int = 0
     initial_order_id: str | None = None

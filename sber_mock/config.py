@@ -41,6 +41,9 @@ class Settings:
     ttl_bindings_secs: int = 2592000
     ttl_tmp_secs: int = 300
     outbox_attempt_timeout_secs: float = 10.0
+    allowed_callback_hosts: tuple[str, ...] = ()
+    control_api_enabled: bool = True
+    control_api_token: str | None = None
 
 
 def _default_merchants() -> dict[str, MerchantCredential]:
@@ -123,7 +126,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     source = os.environ if env is None else env
     host = (source.get("SBER_MOCK_HOST") or "127.0.0.1").strip()
     port = int(source.get("SBER_MOCK_PORT") or "8080")
-    public_base_url = (source.get("SBER_MOCK_PUBLIC_BASE_URL") or f"http://{host}:{port}").rstrip("/")
+    default_public_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    public_base_url = (
+        source.get("SBER_MOCK_PUBLIC_BASE_URL") or f"http://{default_public_host}:{port}"
+    ).rstrip("/")
 
     callback_format = (source.get("SBER_MOCK_CALLBACK_FORMAT") or "json").strip()
     if callback_format not in ("json", "json_checksum", "legacy_hmac"):
@@ -132,6 +138,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     log_format = (source.get("SBER_MOCK_LOG_FORMAT") or "pretty").strip()
     if log_format not in ("pretty", "json"):
         raise ValueError(f"Unsupported SBER_MOCK_LOG_FORMAT: {log_format}")
+
+    raw_hosts = source.get("SBER_MOCK_ALLOWED_CALLBACK_HOSTS") or ""
+    allowed_hosts = tuple(
+        item.strip().lower() for item in raw_hosts.split(",") if item.strip()
+    )
 
     return Settings(
         host=host,
@@ -154,4 +165,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         outbox_attempt_timeout_secs=max(
             0.1, float(source.get("SBER_MOCK_OUTBOX_ATTEMPT_TIMEOUT_SECS") or "10.0")
         ),
+        allowed_callback_hosts=allowed_hosts,
+        control_api_enabled=_parse_bool(source.get("SBER_MOCK_CONTROL_API_ENABLED"), True),
+        control_api_token=(source.get("SBER_MOCK_CONTROL_TOKEN") or "").strip() or None,
     )

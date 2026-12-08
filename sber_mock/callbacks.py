@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import logging
 import os
+from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 import uuid
@@ -16,7 +17,7 @@ import httpx
 
 from .config import CallbackFormat, Settings
 from .facts import FactStore, hash_key
-from .logging_setup import log_event
+from .logging_setup import log_event, redact_url
 from .models import CallbackDelivery
 
 logger = logging.getLogger("sber_mock.callbacks")
@@ -178,7 +179,7 @@ class CallbackDispatcher:
             order_number=order_number,
             operation=operation,
             status=status,
-            target_url=target.url,
+            target_url=redact_url(target.url),
             format=target.fmt,
             checksum=checksum,
             attempts=attempts,
@@ -212,8 +213,11 @@ class OutboxWorker:
             else int(settings.outbox_attempt_timeout_secs * 1000)
         )
         self._last_sweep_monotonic = 0.0
+        self._reconcile_offset = 0
 
-    def _resolve_target(self, intent: Mapping[str, Any]) -> CallbackTarget:
+    def _resolve_target(
+        self, odir: Path, intent: Mapping[str, Any]
+    ) -> CallbackTarget | None:
         merchant_name = str(intent.get("merchant") or "")
         merchant = self.settings.merchants.get(merchant_name)
         secret = (
@@ -221,13 +225,28 @@ class OutboxWorker:
             or self.settings.callback_secret
         )
         fmt = str(intent.get("fmt") or self.settings.callback_format)
+
+        url: str | None = intent.get("url")
+        if not url and intent.get("url_source") == "order":
+            order_fact = self.store.get(odir, "order")
+            if order_fact and order_fact.get("dynamic_callback_url"):
+                url = str(order_fact["dynamic_callback_url"])
+            elif order_fact and order_fact.get("urls_in_meta"):
+                meta_fact = self.store.get(odir, "meta")
+                if meta_fact and meta_fact.get("dynamic_callback_url"):
+                    url = str(meta_fact["dynamic_callback_url"])
+        if not url:
+            url = (merchant.callback_url if merchant else None) or self.settings.callback_url
+        if not url:
+            return None
+
         return CallbackTarget(
-            url=str(intent["url"]),
+            url=str(url),
             secret=secret,
             fmt=fmt,  # type: ignore[arg-type]
         )
 
-    def _delivery_from_state(self, state: dict[str, Any]) -> CallbackDelivery:
+    def _delivery_from_state(self, odir: Path, state: dict[str, Any]) -> CallbackDelivery:
         intent = state["intent"]
         tries = state["tries"]
         done = state["done"]
@@ -237,14 +256,26 @@ class OutboxWorker:
         order_number = str(intent["order_number"])
         operation = str(intent["operation"])
         status = int(intent["status"])
-        target = self._resolve_target(intent)
-        payload, _, checksum = self.dispatcher.build_signed_request(
-            order_id=order_id,
-            order_number=order_number,
-            operation=operation,
-            status=status,
-            target=target,
-        )
+        target = self._resolve_target(odir, intent)
+        fmt = target.fmt if target else str(intent.get("fmt") or self.settings.callback_format)
+        if target is not None:
+            payload, _, checksum = self.dispatcher.build_signed_request(
+                order_id=order_id,
+                order_number=order_number,
+                operation=operation,
+                status=status,
+                target=target,
+            )
+            display_url = redact_url(target.url)
+        else:
+            payload = {
+                "mdOrder": order_id,
+                "orderNumber": order_number,
+                "operation": operation,
+                "status": status,
+            }
+            checksum = None
+            display_url = ""
 
         if done is not None:
             success = True
@@ -273,8 +304,8 @@ class OutboxWorker:
             order_number=order_number,
             operation=operation,
             status=status,
-            target_url=target.url,
-            format=target.fmt,
+            target_url=display_url,
+            format=fmt,
             checksum=checksum,
             attempts=len(tries),
             http_status=http_status,
@@ -284,43 +315,95 @@ class OutboxWorker:
             payload=payload,
         )
 
+    def _decide_next_attempt(
+        self,
+        state: dict[str, Any],
+        now_ms: int,
+        *,
+        own_failed_try: int | None = None,
+    ) -> tuple[str, int]:
+        """Single shared eligibility decision used by both fast-path delivery and sweep()."""
+        if state["done"] is not None or state["stop"] is not None:
+            return "done_or_stop", 0
+
+        intent = state["intent"]
+        due_at_ms = int(intent.get("due_at_ms") or 0)
+        if due_at_ms > now_ms:
+            return "wait_due", 0
+
+        mode = str(intent.get("mode") or "at_least_once")
+        max_tries = 1 if mode == "at_most_once" else max(1, int(intent.get("max_tries") or 1))
+        tries = state["tries"]
+        if not tries:
+            return "claim", 1
+
+        last_n, last_try = tries[-1]
+        elapsed_ms = now_ms - int(last_try.get("started_at_ms") or 0)
+        if own_failed_try != last_n and elapsed_ms < self.attempt_timeout_ms:
+            return "in_flight", 0
+
+        if mode == "at_most_once":
+            return "stop_at_most_once", last_n
+        if last_n >= max_tries:
+            return "stop_exhausted", last_n
+        return "claim", last_n + 1
+
     async def deliver_intent(self, order_id: str, name: str) -> CallbackDelivery | None:
         """Fast-path async delivery for a single outbox intent."""
         odir = self.store.order_dir(order_id)
         order_hash = odir.name
-        state = self.store.read_outbox_state(odir, name)
-        if state is None:
-            return None
+        own_failed_try: int | None = None
 
-        intent = state["intent"]
-        if state["done"] is not None or state["stop"] is not None:
-            self.store.remove_outbox_ptr(order_hash, name)
-            return self._delivery_from_state(state)
+        while True:
+            state = self.store.read_outbox_state(odir, name)
+            if state is None:
+                return None
 
-        if int(intent.get("due_at_ms") or 0) > self._clock():
-            return None
-
-        mode = str(intent.get("mode") or "at_least_once")
-        max_tries = 1 if mode == "at_most_once" else max(1, int(intent.get("max_tries") or 1))
-        retry_delay_ms = max(0, int(intent.get("retry_delay_ms") or 0))
-        start_try = (state["tries"][-1][0] + 1) if state["tries"] else 1
-        if mode == "at_most_once" and state["tries"]:
-            return None
-
-        target = self._resolve_target(intent)
-        for attempt in range(start_try, max_tries + 1):
-            if (
-                self.store.get(odir, f"outbox_{name}.done") is not None
-                or self.store.get(odir, f"outbox_{name}.stop") is not None
-            ):
+            intent = state["intent"]
+            now_ms = self._clock()
+            action, num = self._decide_next_attempt(
+                state, now_ms, own_failed_try=own_failed_try
+            )
+            if action == "done_or_stop":
                 self.store.remove_outbox_ptr(order_hash, name)
                 break
-
-            now_ms = self._clock()
-            claimed, _ = self.store.claim_outbox_try(order_id, name, attempt, now_ms)
-            if not claimed:
-                # Another worker claimed this attempt; let it finish or wait for sweep timeout.
+            if action in ("wait_due", "in_flight"):
+                return self._delivery_from_state(odir, state)
+            if action == "stop_at_most_once":
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "at_most_once_claimed", "attempts": num, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
                 break
+            if action == "stop_exhausted":
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "exhausted", "attempts": num, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
+                break
+
+            target = self._resolve_target(odir, intent)
+            if target is None:
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "missing_target_url", "attempts": 0, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
+                break
+
+            claimed, _ = self.store.claim_outbox_try(order_id, name, num, now_ms)
+            if not claimed:
+                # Another worker just claimed this attempt; exit without racing the next try.
+                break
+
+            mode = str(intent.get("mode") or "at_least_once")
+            max_tries = 1 if mode == "at_most_once" else max(1, int(intent.get("max_tries") or 1))
+            retry_delay_ms = max(0, int(intent.get("retry_delay_ms") or 0))
 
             succeeded, http_status, last_error, _, _ = await self.dispatcher.send_once(
                 order_id=order_id,
@@ -334,7 +417,7 @@ class OutboxWorker:
                 self.store.mark_outbox_done(
                     order_id,
                     name,
-                    {"try_n": attempt, "http_status": http_status, "ts_ms": finish_ms},
+                    {"try_n": num, "http_status": http_status, "ts_ms": finish_ms},
                     ts_ms=finish_ms,
                 )
                 log_event(
@@ -347,12 +430,12 @@ class OutboxWorker:
                     operation=str(intent["operation"]),
                     target_url=target.url,
                     format=target.fmt,
-                    attempts=attempt,
+                    attempts=num,
                     http_status=http_status,
                 )
                 break
 
-            if mode == "at_most_once" or attempt >= max_tries:
+            if mode == "at_most_once" or num >= max_tries:
                 reason = "at_most_once_failed" if mode == "at_most_once" else "exhausted"
                 self.store.mark_outbox_stop(
                     order_id,
@@ -361,7 +444,7 @@ class OutboxWorker:
                         "reason": reason,
                         "last_http_status": http_status,
                         "last_error": last_error,
-                        "attempts": attempt,
+                        "attempts": num,
                         "ts_ms": finish_ms,
                     },
                     ts_ms=finish_ms,
@@ -376,38 +459,146 @@ class OutboxWorker:
                     operation=str(intent["operation"]),
                     target_url=target.url,
                     format=target.fmt,
-                    attempts=attempt,
+                    attempts=num,
                     http_status=http_status,
                     error=last_error,
                 )
                 break
 
+            own_failed_try = num
             if retry_delay_ms > 0:
-                await asyncio.sleep((retry_delay_ms / 1000.0) * attempt)
+                await asyncio.sleep((retry_delay_ms / 1000.0) * num)
 
         latest = self.store.read_outbox_state(odir, name)
-        return self._delivery_from_state(latest) if latest else None
+        return self._delivery_from_state(odir, latest) if latest else None
 
-    async def sweep(self, *, force: bool = False, reconcile_limit: int = 50) -> int:
+    def reconcile_order_dir(self, odir: Path) -> None:
+        """Reconstruct missing outbox intents from committed facts and restore missing .ptr files."""
+        order_fact = self.store.get(odir, "order")
+        if order_fact is not None:
+            order_id = str(order_fact["key"])
+            order_number = str(order_fact["order_number"])
+            merchant = str(order_fact["merchant"])
+
+            has_dynamic = bool(order_fact.get("dynamic_callback_url"))
+            if not has_dynamic and order_fact.get("urls_in_meta"):
+                meta_fact = self.store.get(odir, "meta")
+                has_dynamic = bool(meta_fact and meta_fact.get("dynamic_callback_url"))
+            url_source = "order" if has_dynamic else "default"
+
+            def _ensure_fact_outbox(
+                fact: Mapping[str, Any] | None,
+                name: str,
+                operation: str,
+                status: int,
+                due_at_ms: int,
+            ) -> None:
+                if not fact or not fact.get("cb_expected") or not fact.get("cb_delivery_id"):
+                    return
+                if self.store.get(odir, f"outbox_{name}") is not None:
+                    return
+                mode = str(fact.get("cb_mode") or "at_least_once")
+                fmt = str(fact.get("cb_fmt") or self.settings.callback_format)
+                created, actual = self.store.create_outbox_intent(
+                    order_id,
+                    name,
+                    {
+                        "delivery_id": str(fact["cb_delivery_id"]),
+                        "order_number": order_number,
+                        "merchant": merchant,
+                        "operation": operation,
+                        "status": status,
+                        "url_source": url_source,
+                        "fmt": fmt,
+                        "mode": mode,
+                        "max_tries": (
+                            1 if mode == "at_most_once" else self.settings.callback_retries
+                        ),
+                        "retry_delay_ms": int(self.settings.callback_retry_delay * 1000),
+                    },
+                    due_at_ms=due_at_ms,
+                    ts_ms=due_at_ms,
+                )
+                if created:
+                    self.store.put_index_once(
+                        "delivery",
+                        str(actual["delivery_id"]),
+                        {"order_id": order_id, "outbox_name": name},
+                        ts_ms=due_at_ms,
+                    )
+
+            _ensure_fact_outbox(
+                order_fact, "cb_created", "created", 1, int(order_fact["created_at_ms"])
+            )
+
+            confirmed = self.store.get(odir, "confirmed")
+            if confirmed is not None:
+                outcome = str(confirmed.get("outcome") or "")
+                cts = int(confirmed["ts_ms"])
+                if outcome == "success":
+                    op = str(confirmed.get("op") or "deposited")
+                    _ensure_fact_outbox(
+                        confirmed,
+                        "cb_approved" if op == "approved" else "cb_deposited",
+                        op,
+                        1,
+                        cts,
+                    )
+                elif outcome == "decline":
+                    _ensure_fact_outbox(confirmed, "cb_declined", "declined", 0, cts)
+                elif outcome == "expired":
+                    _ensure_fact_outbox(
+                        confirmed, "cb_expired", "declinedByTimeout", 0, cts
+                    )
+
+            for _, tf in self.store.list_numbered(odir, "txn"):
+                top = str(tf.get("op") or "")
+                tts = int(tf["ts_ms"])
+                if top == "deposit":
+                    _ensure_fact_outbox(tf, "cb_deposited", "deposited", 1, tts)
+                elif top == "reverse":
+                    _ensure_fact_outbox(tf, "cb_reversed", "reversed", 1, tts)
+                elif top == "refund":
+                    _ensure_fact_outbox(
+                        tf, f"cb_refund_{int(tf['refund_n'])}", "refunded", 1, tts
+                    )
+
+        for name in self.store.list_outbox_names_in_dir(odir):
+            state = self.store.read_outbox_state(odir, name)
+            if state and state["done"] is None and state["stop"] is None:
+                intent = state["intent"]
+                self.store.ensure_outbox_ptr(
+                    str(intent["key"]),
+                    odir.name,
+                    name,
+                    int(intent.get("due_at_ms") or 0),
+                )
+
+    async def sweep(
+        self, *, force: bool = False, reconcile_limit: int | None = 50
+    ) -> int:
         """Pick up due/orphaned outbox pointers across worker restarts or crashes."""
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_sweep_monotonic) < 1.0:
             return 0
         self._last_sweep_monotonic = now_mono
 
-        # Reconcile any order outbox intents whose .ptr was lost prior to creation/restart
-        if reconcile_limit > 0:
-            for odir in self.store.list_order_dirs()[:reconcile_limit]:
-                for name in self.store.list_outbox_names_in_dir(odir):
-                    state = self.store.read_outbox_state(odir, name)
-                    if state and state["done"] is None and state["stop"] is None:
-                        intent = state["intent"]
-                        self.store.ensure_outbox_ptr(
-                            str(intent["key"]),
-                            odir.name,
-                            name,
-                            int(intent.get("due_at_ms") or 0),
-                        )
+        # Reconcile committed facts & restore missing .ptr files using a rotating cursor
+        order_dirs = self.store.list_order_dirs()
+        if order_dirs:
+            if reconcile_limit is None or reconcile_limit >= len(order_dirs):
+                batch = order_dirs
+                self._reconcile_offset = 0
+            elif reconcile_limit > 0:
+                if self._reconcile_offset >= len(order_dirs):
+                    self._reconcile_offset = 0
+                end = self._reconcile_offset + reconcile_limit
+                batch = order_dirs[self._reconcile_offset : end]
+                self._reconcile_offset = 0 if end >= len(order_dirs) else end
+            else:
+                batch = []
+            for odir in batch:
+                self.reconcile_order_dir(odir)
 
         executed = 0
         now_ms = self._clock()
@@ -425,55 +616,48 @@ class OutboxWorker:
 
             intent = state["intent"]
             order_id = str(intent["key"])
-            if state["done"] is not None or state["stop"] is not None:
+            action, num = self._decide_next_attempt(state, now_ms)
+            if action == "done_or_stop":
                 self.store.remove_outbox_ptr(order_hash, name)
                 continue
-
-            due_at_ms = int(intent.get("due_at_ms") or 0)
-            if due_at_ms > now_ms:
+            if action in ("wait_due", "in_flight"):
+                continue
+            if action == "stop_at_most_once":
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "at_most_once_claimed", "attempts": num, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
+                continue
+            if action == "stop_exhausted":
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "exhausted", "attempts": num, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
                 continue
 
-            mode = str(intent.get("mode") or "at_least_once")
-            max_tries = (
-                1 if mode == "at_most_once" else max(1, int(intent.get("max_tries") or 1))
-            )
-            tries = state["tries"]
+            target = self._resolve_target(odir, intent)
+            if target is None:
+                self.store.mark_outbox_stop(
+                    order_id,
+                    name,
+                    {"reason": "missing_target_url", "attempts": 0, "ts_ms": now_ms},
+                    ts_ms=now_ms,
+                )
+                continue
 
-            if tries:
-                last_n, last_try = tries[-1]
-                elapsed_ms = now_ms - int(last_try.get("started_at_ms") or 0)
-                if elapsed_ms < self.attempt_timeout_ms:
-                    continue
-                if mode == "at_most_once":
-                    self.store.mark_outbox_stop(
-                        order_id,
-                        name,
-                        {
-                            "reason": "at_most_once_claimed",
-                            "attempts": last_n,
-                            "ts_ms": now_ms,
-                        },
-                        ts_ms=now_ms,
-                    )
-                    continue
-                if last_n >= max_tries:
-                    self.store.mark_outbox_stop(
-                        order_id,
-                        name,
-                        {"reason": "exhausted", "attempts": last_n, "ts_ms": now_ms},
-                        ts_ms=now_ms,
-                    )
-                    continue
-                next_n = last_n + 1
-            else:
-                next_n = 1
-
-            claimed, _ = self.store.claim_outbox_try(order_id, name, next_n, now_ms)
+            claimed, _ = self.store.claim_outbox_try(order_id, name, num, now_ms)
             if not claimed:
                 continue
 
             executed += 1
-            target = self._resolve_target(intent)
+            mode = str(intent.get("mode") or "at_least_once")
+            max_tries = (
+                1 if mode == "at_most_once" else max(1, int(intent.get("max_tries") or 1))
+            )
             succeeded, http_status, last_error, _, _ = await self.dispatcher.send_once(
                 order_id=order_id,
                 order_number=str(intent["order_number"]),
@@ -486,7 +670,7 @@ class OutboxWorker:
                 self.store.mark_outbox_done(
                     order_id,
                     name,
-                    {"try_n": next_n, "http_status": http_status, "ts_ms": finish_ms},
+                    {"try_n": num, "http_status": http_status, "ts_ms": finish_ms},
                     ts_ms=finish_ms,
                 )
                 log_event(
@@ -499,10 +683,10 @@ class OutboxWorker:
                     operation=str(intent["operation"]),
                     target_url=target.url,
                     format=target.fmt,
-                    attempts=next_n,
+                    attempts=num,
                     http_status=http_status,
                 )
-            elif mode == "at_most_once" or next_n >= max_tries:
+            elif mode == "at_most_once" or num >= max_tries:
                 self.store.mark_outbox_stop(
                     order_id,
                     name,
@@ -510,7 +694,7 @@ class OutboxWorker:
                         "reason": "at_most_once_failed" if mode == "at_most_once" else "exhausted",
                         "last_http_status": http_status,
                         "last_error": last_error,
-                        "attempts": next_n,
+                        "attempts": num,
                         "ts_ms": finish_ms,
                     },
                     ts_ms=finish_ms,
@@ -525,7 +709,7 @@ class OutboxWorker:
                     operation=str(intent["operation"]),
                     target_url=target.url,
                     format=target.fmt,
-                    attempts=next_n,
+                    attempts=num,
                     http_status=http_status,
                     error=last_error,
                 )
@@ -540,7 +724,7 @@ class OutboxWorker:
                 state = self.store.read_outbox_state(odir, name)
                 if state is None:
                     continue
-                delivery = self._delivery_from_state(state)
+                delivery = self._delivery_from_state(odir, state)
                 items.append((delivery.timestamp_ms, str(state["intent"]["ts"]), delivery))
         items.sort(key=lambda row: (row[0], row[1]), reverse=True)
         return [row[2] for row in items]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import json
 import logging
 import os
@@ -105,9 +107,17 @@ async def _parse_gateway_params(
             return None, {"errorCode": "5", "errorMessage": "Invalid form body"}
 
     try:
-        return _coerce_flat_params(merged), None
+        coerced = _coerce_flat_params(merged)
     except json.JSONDecodeError:
         return None, {"errorCode": "5", "errorMessage": "Invalid JSON in form field"}
+    if strict_null:
+        null_key = _find_null_key(coerced)
+        if null_key:
+            return None, {
+                "errorCode": "5",
+                "errorMessage": f"Null value is not allowed for parameter: {null_key}",
+            }
+    return coerced, None
 
 
 def _append_order_query(url: str, order_id: str) -> str:
@@ -141,11 +151,46 @@ def create_app(
         attempt_timeout_ms=int(cfg.outbox_attempt_timeout_secs * 1000),
     )
 
+    async def _periodic_maintenance() -> None:
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                await outbox_worker.sweep()
+                store.cleanup_ttl(
+                    ttl_orders_secs=cfg.ttl_orders_secs,
+                    ttl_bindings_secs=cfg.ttl_bindings_secs,
+                    ttl_tmp_secs=cfg.ttl_tmp_secs,
+                )
+            except Exception as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "outbox.periodic_sweep_error",
+                    pid=os.getpid(),
+                    error=str(exc),
+                )
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         try:
+            await outbox_worker.sweep(force=True, reconcile_limit=None)
+        except Exception as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "outbox.startup_sweep_error",
+                pid=os.getpid(),
+                error=str(exc),
+            )
+        sweep_task = asyncio.create_task(_periodic_maintenance())
+        try:
             yield
         finally:
+            sweep_task.cancel()
+            try:
+                await sweep_task
+            except asyncio.CancelledError:
+                pass
             store.close()
 
     app = FastAPI(title="sber-acquiring-mock", version=__version__, lifespan=lifespan)
@@ -260,7 +305,7 @@ def create_app(
         params, err = await _parse_gateway_params(request, cfg.strict_null)
         if err or params is None:
             return JSONResponse(err)
-        res = engine.decline(params)
+        res = engine.decline(params, idempotency_key=request.headers.get("x-idempotencyKey"))
         _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
@@ -268,7 +313,9 @@ def create_app(
         params, err = await _parse_gateway_params(request, cfg.strict_null)
         if err or params is None:
             return JSONResponse(err)
-        res = engine.payment_order_binding(params)
+        res = engine.payment_order_binding(
+            params, idempotency_key=request.headers.get("x-idempotencyKey")
+        )
         _schedule_outbox(background_tasks, res.outbox_intents)
         return JSONResponse(res.response)
 
@@ -383,6 +430,22 @@ def create_app(
     # ------------------------------------------------------------------
     # Headless Control API & Inspector UI
     # ------------------------------------------------------------------
+    def _check_control_access(request: Request) -> JSONResponse | None:
+        if not cfg.control_api_enabled:
+            return JSONResponse({"error": "Control API is disabled"}, status_code=403)
+        if cfg.control_api_token:
+            provided = (request.headers.get("x-mock-control-token") or "").strip()
+            if not provided:
+                auth_hdr = (request.headers.get("authorization") or "").strip()
+                if auth_hdr.lower().startswith("bearer "):
+                    provided = auth_hdr[7:].strip()
+            if not provided or not hmac.compare_digest(
+                cfg.control_api_token.encode("utf-8"),
+                provided.encode("utf-8"),
+            ):
+                return JSONResponse({"error": "Unauthorized control request"}, status_code=401)
+        return None
+
     @app.get("/_mock/health")
     async def mock_health():
         return {
@@ -394,7 +457,10 @@ def create_app(
         }
 
     @app.get("/_mock/state")
-    async def mock_state():
+    async def mock_state(request: Request):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         return {
             "orders": [
                 {
@@ -432,6 +498,9 @@ def create_app(
 
     @app.post("/_mock/orders/{order_id}/pay")
     async def mock_force_pay(order_id: str, request: Request, background_tasks: BackgroundTasks):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         raw = await request.body()
         body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
         res = engine.force_pay(order_id, pan=body.get("pan"))
@@ -441,6 +510,9 @@ def create_app(
 
     @app.post("/_mock/orders/{order_id}/decline")
     async def mock_force_decline(order_id: str, request: Request, background_tasks: BackgroundTasks):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         raw = await request.body()
         body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
         res = engine.force_decline(
@@ -453,19 +525,28 @@ def create_app(
         return JSONResponse(res.response, status_code=status_code)
 
     @app.post("/_mock/orders/{order_id}/expire")
-    async def mock_force_expire(order_id: str, background_tasks: BackgroundTasks):
+    async def mock_force_expire(order_id: str, request: Request, background_tasks: BackgroundTasks):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         res = engine.force_expire(order_id)
         _schedule_outbox(background_tasks, res.outbox_intents)
         status_code = 404 if res.response.get("error") == "Order not found" else 200
         return JSONResponse(res.response, status_code=status_code)
 
     @app.post("/_mock/reset")
-    async def mock_reset():
+    async def mock_reset(request: Request):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         engine.reset()
         return {"ok": True}
 
     @app.get("/_mock/callbacks")
-    async def mock_callbacks():
+    async def mock_callbacks(request: Request):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         return {
             "deliveries": [
                 {
@@ -488,7 +569,10 @@ def create_app(
         }
 
     @app.post("/_mock/callbacks/{delivery_id}/resend")
-    async def mock_resend_callback(delivery_id: str):
+    async def mock_resend_callback(delivery_id: str, request: Request):
+        denied = _check_control_access(request)
+        if denied is not None:
+            return denied
         created_intent = engine.create_resend_intent(delivery_id)
         if not created_intent:
             return JSONResponse({"error": "Delivery not found"}, status_code=404)

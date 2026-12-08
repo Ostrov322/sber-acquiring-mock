@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 
 from .cards import PUBLIC_TEST_CARDS
-from .models import STATE_NAMES, OrderState
+from .models import STATE_NAMES, OrderState, OrderStatusCode
 
 _BASE_CSS = """
 :root {
@@ -87,6 +87,14 @@ def render_payment_page(order: OrderState, error: str | None = None) -> str:
         )
 
     error_box = f'<div class="alert">{html.escape(error)}</div>' if error else ""
+    resume_box = ""
+    if order.status == OrderStatusCode.ACS_PENDING:
+        resume_box = (
+            '<div class="alert" style="background:rgba(59,130,246,0.12);border-color:rgba(59,130,246,0.35);color:#bfdbfe;">'
+            '3-D Secure challenge is already in progress for this order. '
+            f'<a href="/pp/3ds?orderId={html.escape(order.order_id)}"><strong>Resume 3-D Secure Verification &rarr;</strong></a>'
+            "</div>"
+        )
     state_name = html.escape(STATE_NAMES.get(order.status, "CREATED"))
 
     return f"""<!doctype html>
@@ -109,6 +117,7 @@ def render_payment_page(order: OrderState, error: str | None = None) -> str:
         <div class="amount">{_format_amount_rub(order.amount, order.currency)}</div>
       </div>
       {error_box}
+      {resume_box}
       <form method="post" action="/pp/submit">
         <input type="hidden" name="orderId" value="{html.escape(order.order_id)}" />
         <div class="field">
